@@ -21,5 +21,7 @@ export const OAUTH_SCOPES = [
 export const APP_DATA_FOLDER = 'appDataFolder';
 export const PROFILE_FILE_NAME = 'profile.json';
 export const RECORDS_FILE_NAME = 'records.json';
+export const CRM_BACKUP_FILE_NAME = 'crm-backup.json';
+export const BACKUP_STATUS_FILE_NAME = 'backup-status.json';
 export const PROFILE_APP_PROPERTY_KEY = 'mycloudGoogleSub';
 export const RECORDS_APP_PROPERTY_KEY = 'mycloudGoogleSub';

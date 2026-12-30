@@ -3,6 +3,7 @@ import { useAuth } from './context/AuthContext.jsx';
 import Spinner from './components/Spinner.jsx';
 import Login from './pages/Login.jsx';
 import Dashboard from './pages/Dashboard.jsx';
+import GoogleDriveStorage from './pages/GoogleDriveStorage.jsx';
 import NotFound from './pages/NotFound.jsx';
 
 function FullScreenLoader() {
@@ -37,6 +38,14 @@ export default function App() {
         element={
           <Protected>
             <Dashboard />
+          </Protected>
+        }
+      />
+      <Route
+        path="/settings/google-drive"
+        element={
+          <Protected>
+            <GoogleDriveStorage />
           </Protected>
         }
       />

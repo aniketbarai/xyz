@@ -1,8 +1,10 @@
 // Small in-memory fixed-window rate limiter. Per-process; resets on deploy.
 // Protects the auth endpoints from brute force without external dependencies.
-const buckets = new Map();
+// Each limiter instance owns its buckets — a global map would make unrelated
+// limiters (auth vs backup) spend each other's allowance for the same IP.
 
 export function rateLimit({ windowMs = 5 * 60 * 1000, max = 60 } = {}) {
+  const buckets = new Map();
   return (req, res, next) => {
     const key = req.ip || req.socket?.remoteAddress || 'unknown';
     const now = Date.now();

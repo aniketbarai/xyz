@@ -14,7 +14,11 @@ import { randomToken, sha256Base64Url, signState, verifyState } from '../utils/c
 const STATE_TTL_MS = 10 * 60 * 1000;
 export const OAUTH_CSRF_COOKIE = 'mycloud_oauth_state';
 
-/** True when the Google OAuth credentials and session secret are configured. */
+export function hasDriveAppDataScope(scope) {
+  const scopes = typeof scope === 'string' ? scope.split(/\s+/).filter(Boolean) : [];
+  return scopes.includes('https://www.googleapis.com/auth/drive.appdata');
+}
+
 export function isOAuthConfigured() {
   return Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET && !env.usingEphemeralSessionSecret);
 }
@@ -147,7 +151,9 @@ function normalizeTokenResponse(body, existingRefreshToken) {
     access_token: body.access_token,
     refresh_token: body.refresh_token || existingRefreshToken || null,
     expires_at: Date.now() + expiresInSec * 1000,
-    scope: body.scope || OAUTH_SCOPES.join(' '),
+    // Never assume scopes Google did not report. An unknown scope is treated
+    // as "not granted" so the Drive surface can prompt for reauthorization.
+    scope: typeof body.scope === 'string' ? body.scope : '',
     token_type: body.token_type || 'Bearer',
     id_token: body.id_token || null,
   };
