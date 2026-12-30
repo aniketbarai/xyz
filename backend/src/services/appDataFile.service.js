@@ -30,11 +30,8 @@ function responseEtag(response) {
   return response.headers.get('etag') || response.headers.get('ETag') || null;
 }
 
-/**
- * Lists files in the authenticated user's App Data Folder only.
- * Never touches any other Drive space — `spaces=appDataFolder` is mandatory.
- */
-export async function listAppDataFiles(accessToken, extraParams = {}) {
+/** Lists one page of App Data Folder files. */
+export async function listAppDataFilesPage(accessToken, extraParams = {}) {
   const params = new URLSearchParams({
     spaces: APP_DATA_FOLDER,
     fields: DEFAULT_FILE_FIELDS,
@@ -53,7 +50,37 @@ export async function listAppDataFiles(accessToken, extraParams = {}) {
   await assertGoogleOk(response);
 
   const body = await response.json();
-  return Array.isArray(body.files) ? body.files : [];
+  return {
+    files: Array.isArray(body.files) ? body.files : [],
+    nextPageToken: typeof body.nextPageToken === 'string' ? body.nextPageToken : null,
+  };
+}
+
+/** Lists every file in the App Data Folder, following pagination. */
+export async function listAllAppDataFiles(accessToken, extraParams = {}) {
+  const { pageSize, ...rest } = extraParams;
+  const files = [];
+  let pageToken;
+  do {
+    const page = await listAppDataFilesPage(accessToken, {
+      ...rest,
+      pageSize: pageSize || '1000',
+      fields: 'nextPageToken,files(id,name,mimeType,size,createdTime,modifiedTime,headRevisionId,version,appProperties)',
+      ...(pageToken ? { pageToken } : {}),
+    });
+    files.push(...page.files);
+    pageToken = page.nextPageToken;
+  } while (pageToken);
+  return files;
+}
+
+/**
+ * Lists one page of files in the authenticated user's App Data Folder only.
+ * Never touches any other Drive space — `spaces=appDataFolder` is mandatory.
+ */
+export async function listAppDataFiles(accessToken, extraParams = {}) {
+  const { files } = await listAppDataFilesPage(accessToken, extraParams);
+  return files;
 }
 
 export const getStorageFiles = listAppDataFiles;

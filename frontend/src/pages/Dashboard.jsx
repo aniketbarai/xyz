@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import Logo from '../components/Logo.jsx';
 import Spinner from '../components/Spinner.jsx';
 import ConfirmModal from '../components/ConfirmModal.jsx';
@@ -165,13 +165,21 @@ export default function Dashboard() {
             <Logo size={24} />
             <span className="text-sm font-semibold tracking-tight text-ink">MyCloud</span>
           </div>
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="rounded-lg border border-line bg-white px-3 py-1.5 text-xs font-medium text-ink transition hover:border-line-strong hover:bg-neutral-50"
-          >
-            Sign out
-          </button>
+          <div className="flex items-center gap-2">
+            <Link
+              to="/settings/google-drive"
+              className="rounded-lg border border-line bg-white px-3 py-1.5 text-xs font-medium text-ink transition hover:border-line-strong hover:bg-neutral-50"
+            >
+              Google Drive Storage
+            </Link>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="rounded-lg border border-line bg-white px-3 py-1.5 text-xs font-medium text-ink transition hover:border-line-strong hover:bg-neutral-50"
+            >
+              Sign out
+            </button>
+          </div>
         </div>
       </header>
 
@@ -224,6 +232,12 @@ export default function Dashboard() {
               <dd className="inline-flex items-center gap-2 font-medium text-ink">
                 <StatusDot ok={storageConnected} />
                 {storageConnected ? 'Google Drive connected' : 'Drive unavailable'}
+                <Link
+                  to="/settings/google-drive"
+                  className="ml-1 text-xs font-semibold text-ink underline underline-offset-2 hover:text-black"
+                >
+                  Manage
+                </Link>
                 {!storageConnected && (
                   <button
                     type="button"

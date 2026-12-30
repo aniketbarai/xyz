@@ -11,32 +11,10 @@ import {
   updateJsonFile,
 } from './appDataFile.service.js';
 import { AppError } from '../utils/errors.js';
+import { withAppDataAccountLock } from './appDataLock.service.js';
 
-// Serializes read-modify-write cycles per Google account inside this process.
-// Cross-instance concurrency is additionally constrained by Drive ETags (If-Match)
-// on updates. A multi-instance deployment cannot create a durable distributed
-// lock without introducing a database, which this app intentionally avoids.
-const accountLocks = new Map();
-
-function withAccountLock(googleSub, operation) {
-  const key = String(googleSub || 'anonymous');
-  const previous = accountLocks.get(key) || Promise.resolve();
-  let release;
-  const current = new Promise((resolve) => {
-    release = resolve;
-  });
-  accountLocks.set(
-    key,
-    previous.then(() => current),
-  );
-
-  return previous
-    .then(operation)
-    .finally(() => {
-      release();
-      if (accountLocks.get(key) === current) accountLocks.delete(key);
-    });
-}
+// App Data Folder mutations share a per-account lock with backup operations.
+// Cross-instance concurrency is additionally constrained by Drive ETags.
 
 const RECORD_LIMITS = {
   fullName: 120,
@@ -235,21 +213,21 @@ function publicSnapshot(snapshot) {
   };
 }
 
+export async function getRecordsLockless(accessToken, user) {
+  const snapshot = await readRecordsFromDrive(accessToken, user.sub);
+  const sorted = [...snapshot.records].sort((a, b) =>
+    new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+  );
+  return { ...publicSnapshot(snapshot), records: sorted };
+}
+
 export async function getRecords(accessToken, user) {
-  return withAccountLock(user.sub, async () => {
-    const snapshot = await readRecordsFromDrive(accessToken, user.sub);
-    const sorted = [...snapshot.records].sort((a, b) => {
-      const left = new Date(b.createdAt).getTime();
-      const right = new Date(a.createdAt).getTime();
-      return (Number.isNaN(left) ? 0 : left) - (Number.isNaN(right) ? 0 : right);
-    });
-    return { ...publicSnapshot(snapshot), records: sorted };
-  });
+  return withAppDataAccountLock(user.sub, () => getRecordsLockless(accessToken, user));
 }
 
 export async function createRecord(accessToken, user, input) {
   const fields = sanitizeRecordInput(input);
-  return withAccountLock(user.sub, async () => {
+  return withAppDataAccountLock(user.sub, async () => {
     const snapshot = await readRecordsFromDrive(accessToken, user.sub);
     const now = new Date().toISOString();
     const record = {
@@ -276,7 +254,7 @@ export async function updateRecord(accessToken, user, recordId, input) {
   }
   const fields = sanitizeRecordInput(input, { partial: true });
 
-  return withAccountLock(user.sub, async () => {
+  return withAppDataAccountLock(user.sub, async () => {
     const snapshot = await readRecordsFromDrive(accessToken, user.sub);
     if (!snapshot.fileId) {
       throw new AppError(404, 'RECORD_NOT_FOUND', 'Record not found.');
@@ -311,7 +289,7 @@ export async function deleteRecord(accessToken, user, recordId) {
     throw new AppError(400, 'RECORD_ID_INVALID', 'Record ID is invalid.');
   }
 
-  return withAccountLock(user.sub, async () => {
+  return withAppDataAccountLock(user.sub, async () => {
     const snapshot = await readRecordsFromDrive(accessToken, user.sub);
     if (!snapshot.fileId) {
       throw new AppError(404, 'RECORD_NOT_FOUND', 'Record not found.');

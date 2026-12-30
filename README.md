@@ -73,26 +73,32 @@ MyCloud is a personal storage space powered by your Google account. Sign in with
 │   │   │   └── google.js      # Google endpoints & scope constants
 │   │   ├── controllers/       # Thin HTTP layer
 │   │   │   ├── auth.controller.js
-│   │   │   └── storage.controller.js
+│   │   │   ├── storage.controller.js
+│   │   │   ├── records.controller.js
+│   │   │   └── backup.controller.js
 │   │   ├── services/          # Business logic (mockable, unit-tested)
 │   │   │   ├── http.client.js # Single outbound fetch entry point
 │   │   │   ├── oauth.service.js   # PKCE, token exchange/refresh, JWKS, revoke
-│   │   │   └── drive.service.js   # appDataFolder profile.json operations
+│   │   │   ├── drive.service.js   # appDataFolder profile.json operations
+│   │   │   ├── records.service.js # records.json CRUD + ETag concurrency
+│   │   │   ├── appDataFile.service.js  # Shared App Data Folder IO (list/get/create/update)
+│   │   │   ├── appDataLock.service.js  # Per-account serialization for folder writes
+│   │   │   └── backup.service.js  # Google Drive Storage page: status, verify, backup
 │   │   ├── middleware/
 │   │   │   ├── session.js     # Decrypt cookie-bound session
 │   │   │   ├── requireAuth.js # Session validation + token refresh
 │   │   │   ├── csrf.js        # Double-submit CSRF enforcement
-│   │   │   └── rateLimit.js   # In-memory limiter for auth endpoints
-│   │   ├── routes/            # Routers mounted at /api/auth, /api/storage
-│   │   └── utils/             # crypto (AES-256-GCM), cookies, error mapping
+│   │   │   └── rateLimit.js   # In-memory limiter for auth/backup endpoints
+│   │   ├── routes/            # /api/auth, /api/storage, /api/records, /api/backup
+│   │   └── utils/             # crypto (AES-256-GCM), cookies, stable JSON + SHA-256, error mapping
 │   └── tests/                 # node:test — crypto unit tests + full mocked flow
 └── frontend/
     ├── vite.config.js         # Dev server + /api proxy → backend
     └── src/
         ├── context/AuthContext.jsx
         ├── lib/api.js         # fetch wrapper with CSRF header injection
-        ├── components/        # Logo, GoogleIcon, Spinner, ConfirmModal
-        └── pages/             # Login, Dashboard, NotFound
+        ├── components/        # Logo, GoogleIcon, Spinner, ConfirmModal, RecordsPanel
+        └── pages/             # Login, Dashboard, GoogleDriveStorage, NotFound
 ```
 
 ---
@@ -259,6 +265,84 @@ A typical Render Web Service configuration is:
 - Writes are serialized per account inside the Node process and use Google Drive **ETag `If-Match` checks** when Google provides an ETag. If the file changed concurrently, the server returns `409`/`RECORDS_CONFLICT` instead of silently overwriting another update.
 - Required fields: `fullName`, `email`, `mobile`. Optional fields: `company`, `notes`. All are length-limited; email and mobile formats are validated on both client and server.
 
+## How Google Drive storage & backup works
+
+The **Google Drive Storage** page at `/settings/google-drive` manages everything in your Drive App Data Folder. It reuses the same OAuth session, CSRF protection and refresh-token machinery as the rest of the app — nothing is reimplemented.
+
+### What the backup contains
+
+MyCloud currently persists exactly two kinds of CRM data, both in your App Data Folder, and **both are included**:
+
+| Source file | Content in backup |
+| --- | --- |
+| `profile.json` | Your stored profile (name, email, notes, identity fields) |
+| `records.json` | Every record in **My Saved Records** |
+
+The brief also lists customers, wedding bookings, enquiries, tasks and appointments — this application does not yet have those entities, so the backup records them under `source.unavailableModules` rather than fabricating empty or fake data. When those modules are added, their collections become additional entries in the same backup envelope.
+
+### The backup file
+
+`crm-backup.json` is written to your App Data Folder with a multipart upload (first backup) or an in-place `files.update` with Google's ETag as `If-Match` (re-backups — no duplicate files are ever created). Shape:
+
+```json
+{
+  "app": "mycloud",
+  "type": "mycloud-crm-backup",
+  "schemaVersion": 1,
+  "backupId": "<uuid>",
+  "googleSub": "<your Google account subject>",
+  "user": { "sub": "…", "email": "…", "name": "…" },
+  "backupTimestamp": "<ISO 8601>",
+  "source": {
+    "application": "MyCloud",
+    "modules": { "profileFile": "profile.json", "recordsFile": "records.json" },
+    "unavailableModules": ["customers", "weddingBookings", "enquiries", "tasks", "appointments"]
+  },
+  "data": { "profile": { "…": "…" }, "records": [ ] },
+  "counts": { "profile": 1, "records": 3 },
+  "integrity": { "algorithm": "sha256", "canonicalization": "stable-json-v1", "contentSha256": "…" }
+}
+```
+
+`integrity.contentSha256` is the SHA-256 of the canonical JSON of everything except the `integrity` block itself.
+
+### Verification protocol (when is "Verified" shown?)
+
+`Backup Now` and `Check Drive Storage` both run the same verification before reporting success:
+
+1. Upload (or locate) `crm-backup.json`.
+2. Re-list the App Data Folder and fetch file **metadata**.
+3. **Download** the file with `files.get?alt=media`.
+4. Parse it — an unparseable file means `INVALID_BACKUP_JSON`.
+5. Check `schemaVersion`, the application marker, and that `googleSub` matches **your** account.
+6. Recompute the **SHA-256** of the downloaded JSON and compare it to `integrity.contentSha256`.
+7. Only if every step passes is the backup reported as **Verified**; otherwise the UI shows the failure, and the stored backup status becomes `failed`.
+
+Verification results are persisted in a small `backup-status.json` in your App Data Folder (`status`, `lastBackupAt`, `lastBackupModifiedTime`, `lastVerifiedAt`, `backupSha256`, `lastError`). The status page compares the recorded `lastBackupModifiedTime` against the backup file's current `modifiedTime`; if Drive shows a newer mtime, the previous "Verified" is **not** reused — the status drops to `Pending` until the next verification.
+
+### Page features
+
+- Connection status: **Connected / Disconnected / Error**, with the signed-in Google account email, storage type (`Google Drive App Data Folder`), Drive scope and total stored files.
+- `Backup Now`, `Check Drive Storage`, `View Stored Files` (table: name, file ID, MIME type, size, created/modified dates, per-file verification status), `Reconnect Google Account` (when needed) and `Disconnect Google Drive` (revokes your Google grant and ends the session; your Drive files are kept).
+- Toast notifications, confirmation dialogs for destructive actions, loading, empty and error states — all built on the existing design system.
+
+### Reauthorization when the Drive scope is missing
+
+The OAuth flow already requests `access_type=offline&prompt=consent&include_granted_scopes=true`. If your session's granted scopes do not include `drive.appdata` (for example, consent was withheld earlier):
+
+- `GET /api/backup/status` returns `200` with `connection: "error"`, `scopeGranted: false` and `lastError.code = DRIVE_SCOPE_MISSING` so the page renders the “Reauthorize Google” banner;
+- the mutating endpoints return `403 DRIVE_SCOPE_MISSING` and perform **no** Drive calls;
+- clicking **Reauthorize Google** (or **Reconnect Google Account**) restarts the same OAuth flow, which re-requests every scope — including `drive.appdata`.
+
+Refresh-token exchanges never assume scopes Google did not report: the scope is taken from Google’s token response verbatim.
+
+### Multi-user guarantees
+
+- Every Drive call uses the **caller’s own access token**; files are resolved only inside `spaces=appDataFolder` of that account.
+- Backup files embed `googleSub`; a foreign value fails verification (`BACKUP_ACCOUNT_MISMATCH`).
+- There is no path that accepts a Drive file ID or Google user ID from the frontend.
+- `disconnect` revokes the grant at Google (`POST /api/auth/disconnect`), destroys the session and denies the session id. Files are never deleted and never readable by another account.
+
 ---
 
 ## API reference
@@ -278,6 +362,10 @@ A typical Render Web Service configuration is:
 | POST   | `/api/records`            | required    | Create a record; returns `201` on Drive save  |
 | PUT    | `/api/records/:id`        | required    | Update a record by server ID                  |
 | DELETE | `/api/records/:id`        | required    | Delete a record by server ID                  |
+| GET    | `/api/backup/status`      | required    | Storage + backup status for `/settings/google-drive` |
+| POST   | `/api/backup/check`       | required    | Re-list the App Data Folder and re-verify `crm-backup.json` |
+| GET    | `/api/backup/files`       | required    | Metadata table of App Data Folder files        |
+| POST   | `/api/backup/now`         | required    | Collect CRM data → upload `crm-backup.json` → download & SHA-256 verify |
 
 Record mutations require an `X-CSRF-Token` header, like all other state-changing routes. Errors return `{ "error": { "code", "message" } }` and never leak tokens or internals.
 
@@ -294,6 +382,11 @@ Record mutations require an `X-CSRF-Token` header, like all other state-changing
 7. Sign in with **Account B**; its **My Saved Records** list must be empty (or contain only Account B’s records).
 8. Create records in **Account B**; sign out and sign back in as **Account A**; Account A’s records must still be intact.
 9. To prove the files are per-account, inspect the App Data Folder via the Google Drive API with `spaces=appDataFolder`; each account sees only its own `profile.json` and `records.json`.
+10. In **Google Drive Storage** (`/settings/google-drive`), click **Backup Now**. It must end as **Verified** — the file `crm-backup.json` appears in **View Stored Files** with a `Verified` badge.
+11. Click **Backup Now** again; the file count must stay the same (the existing backup is updated in place, not duplicated).
+12. Open **View Stored Files**; every file must show real sizes, dates and IDs — nothing hardcoded.
+13. Logout, sign in with **Account B**, open **Google Drive Storage**: it must show an empty folder / `Not configured`. Account B must never see Account A’s `crm-backup.json`.
+14. In Google Cloud Console, add a third (throwaway) OAuth client or temporarily remove the `drive.appdata` scope grant via [myaccount.google.com/permissions](https://myaccount.google.com/permissions) for Account A; reload the page — it must show the **Reauthorize Google** banner, and **Backup Now** must be blocked until you reauthorize.
 
 ## Error handling
 
@@ -311,6 +404,12 @@ Record mutations require an `X-CSRF-Token` header, like all other state-changing
 | `profile.json` corrupted              | `502 PROFILE_UNREADABLE` with a clear message        |
 | CSRF token mismatch                    | `403 CSRF_INVALID`                                   |
 | 6th+ auth request in 5 min            | `429 RATE_LIMITED`                                   |
+| Missing `drive.appdata` in token       | Status page shows `DRIVE_SCOPE_MISSING` + Reauthorize button; mutations return `403 DRIVE_SCOPE_MISSING` |
+| Backup upload OK but verify fails      | `409` with `INVALID_BACKUP_JSON` / `BACKUP_HASH_MISMATCH` / `BACKUP_ACCOUNT_MISMATCH`; status persisted as `failed`; **never** reported as success |
+| Backup file edited out-of-band         | SHA-256 mismatch on next `Check Drive Storage` → `failed` |
+| Drive unreachable / Google 5xx / quota | `502 DRIVE_UNREACHABLE` / `GOOGLE_UNAVAILABLE` with a retry hint |
+| Drive API not enabled in the project   | `403 GOOGLE_ACCESS_DENIED` with an actionable message |
+| App Data Folder empty                  | `backupStatus: not_configured`, empty-state UI with **Backup Now** CTA |
 
 Friendly messages are mapped in `frontend/src/lib/api.js` (`friendlyAuthError`) and on the login page.
 
