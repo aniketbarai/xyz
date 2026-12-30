@@ -202,6 +202,21 @@ npm start             # NODE_ENV=production: backend serves frontend/dist (singl
 
 Set `NODE_ENV=production`, configure the production `GOOGLE_REDIRECT_URI` (e.g. `https://app.example.com/api/auth/google/callback`) **both** in `.env` and as an Authorized Redirect URI in Google Cloud Console, set `FRONTEND_URL` accordingly, and ensure the site is served over **HTTPS** (cookies are `Secure` in production). The Express server will serve `frontend/dist` with SPA fallback when it exists — one deployable unit, no separate web server required (any reverse proxy such as nginx also works in front of it).
 
+Use Node.js **20 or 22** (see `.nvmrc` / root `package.json` `engines`) and make sure build-time dependencies are installed. On hosts that set `NODE_ENV=production` during builds, the root `install:all` script already passes `--include=dev`; if you invoke the commands yourself, use:
+
+```bash
+NPM_CONFIG_PRODUCTION=false npm run install:all
+npm run build
+NODE_ENV=production npm start
+```
+
+A typical Render Web Service configuration is:
+
+- Build command: `NPM_CONFIG_PRODUCTION=false npm run install:all && npm run build`
+- Start command: `NODE_ENV=production npm start`
+- Health check path: `/api/health`
+- Environment variable `NODE_VERSION=22` (recommended; Node 26 is not a supported target for this app)
+
 ---
 
 ## How authentication works
