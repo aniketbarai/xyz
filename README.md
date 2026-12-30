@@ -1,1 +1,314 @@
-# xyz
+# MyCloud
+
+**Your data. Your Google Drive.**
+
+MyCloud is a personal storage space powered by your Google account. Sign in with Google and the app gets access — scoped to the privacy-first **App Data Folder** — to read and write a single `profile.json` file that lives inside *your own* Google Drive. There is no external database: Google Drive's `appDataFolder` **is** the storage layer.
+
+- No MongoDB. No Firebase. No Supabase. No third-party database.
+- The only Drive scope requested is `https://www.googleapis.com/auth/drive.appdata` — never full Drive access.
+- Secrets and tokens never touch the frontend. The browser holds only HTTP-only, SameSite cookies.
+
+---
+
+## Architecture
+
+```
+┌──────────────┐     1. Click "Continue with Google"     ┌──────────────────┐
+│   Browser    │ ───────────────────────────────────────▶ │  Express API     │
+│  (React SPA) │                                          │  /api/auth/google│
+└──────────────┘                                          └────────┬─────────┘
+       ▲                                                        │ 2. 302 → Google
+       │ 6. 302 → /dashboard (HTTP-only session cookie)         ▼
+       │                                              ┌──────────────────┐
+       │                                              │ accounts.google… │
+       │                                              │ consent screen   │
+       │                                              └────────┬─────────┘
+       │                                                       │ 3. auth code
+       │                                              ┌────────▼─────────┐
+       └──────────────────────────────────────────────│  /api/auth/      │
+              5. verify id_token (JWKS)               │  google/callback │
+                 exchange code + PKCE verifier        └────────┬─────────┘
+                                                              │ 4. store encrypted
+                                                              ▼ session cookie
+┌──────────────┐      GET/POST /api/storage/*         ┌──────────────────┐
+│   Browser    │ ───────────────────────────────────▶ │  Express API     │
+│  (dashboard) │  Bearer-less (cookie auth + CSRF)    │  Drive appData   │
+└──────────────┘ ◀─────────────────────────────────── └────────┬─────────┘
+                    JSON (profile.json payload)             │
+                                                      ┌─────▼────────────┐
+                                                      │ Google Drive API │
+                                                      │ appDataFolder    │
+                                                      └──────────────────┘
+```
+
+**Token lifecycle.** Google access tokens expire in ~1 hour. The session cookie holds the refresh token *encrypted* (AES-256-GCM). Every authenticated API call transparently refreshes an expired access token via `oauth2.googleapis.com/token` (`grant_type=refresh_token`). If Google reports `invalid_grant` (revoked access), the session is cleared and the client is told to sign in again.
+
+---
+
+## Tech stack
+
+| Layer     | Technology                                             |
+| --------- | ------------------------------------------------------ |
+| Frontend  | React 19, Vite 7, JavaScript, Tailwind CSS 4           |
+| Backend   | Node.js 20+, Express 4, helmet, cors, cookie-parser    |
+| Auth      | Google OAuth 2.0 Authorization Code Flow + PKCE        |
+| Storage   | Google Drive API v3 — `appDataFolder` scope only       |
+| Session   | Encrypted, HTTP-only, SameSite=Lax cookie, 7-day TTL   |
+| Database  | **None.** All state lives in the user's Drive App Data |
+
+---
+
+## Project structure
+
+```
+├── .env.example               # Copy to .env and fill in your credentials
+├── package.json               # Root scripts (install:all, dev, test)
+├── backend/
+│   ├── package.json
+│   ├── src/
+│   │   ├── server.js          # Entry point: listen, graceful shutdown
+│   │   ├── app.js             # Express app: security headers, CORS, routes
+│   │   ├── config/
+│   │   │   ├── env.js         # Env loading & validation (never logs secrets)
+│   │   │   └── google.js      # Google endpoints & scope constants
+│   │   ├── controllers/       # Thin HTTP layer
+│   │   │   ├── auth.controller.js
+│   │   │   └── storage.controller.js
+│   │   ├── services/          # Business logic (mockable, unit-tested)
+│   │   │   ├── http.client.js # Single outbound fetch entry point
+│   │   │   ├── oauth.service.js   # PKCE, token exchange/refresh, JWKS, revoke
+│   │   │   └── drive.service.js   # appDataFolder profile.json operations
+│   │   ├── middleware/
+│   │   │   ├── session.js     # Decrypt cookie-bound session
+│   │   │   ├── requireAuth.js # Session validation + token refresh
+│   │   │   ├── csrf.js        # Double-submit CSRF enforcement
+│   │   │   └── rateLimit.js   # In-memory limiter for auth endpoints
+│   │   ├── routes/            # Routers mounted at /api/auth, /api/storage
+│   │   └── utils/             # crypto (AES-256-GCM), cookies, error mapping
+│   └── tests/                 # node:test — crypto unit tests + full mocked flow
+└── frontend/
+    ├── vite.config.js         # Dev server + /api proxy → backend
+    └── src/
+        ├── context/AuthContext.jsx
+        ├── lib/api.js         # fetch wrapper with CSRF header injection
+        ├── components/        # Logo, GoogleIcon, Spinner, ConfirmModal
+        └── pages/             # Login, Dashboard, NotFound
+```
+
+---
+
+## Prerequisites
+
+- **Node.js 20+** (tested on Node 22) and npm 10+.
+- A **Google Cloud project** (free) — see below.
+
+---
+
+## Google Cloud Console configuration (required)
+
+You need exactly **four things** from Google: a **Client ID**, a **Client Secret**, an **enabled Drive API**, and an OAuth consent screen that lists your account as a test user (while the app is unverified).
+
+### 1. Create or select a project
+
+1. Go to <https://console.cloud.google.com/projectcreate>.
+2. Create a project named e.g. `mycloud-dev` (or select an existing one).
+
+### 2. Enable the Google Drive API
+
+1. Open **APIs & Services → Library**: <https://console.cloud.google.com/apis/library>
+2. Search for **“Google Drive API”** → click it → **Enable**.
+   (Google Identity / token & userinfo endpoints need no extra enabling.)
+
+### 3. Configure the OAuth consent screen
+
+1. Open **APIs & Services → OAuth consent screen**: <https://console.cloud.google.com/apis/credentials/consent>
+2. **User type:** choose **External** (unless every user is inside your Google Workspace organization, then choose **Internal** and skip test users).
+3. Fill in:
+   - App name: `MyCloud`
+   - User support email: your email
+   - Developer contact information: your email
+4. **Scopes** → *Add or remove scopes* → add:
+   - `openid`
+   - `.../auth/userinfo.email`
+   - `.../auth/userinfo.profile`
+   - `https://www.googleapis.com/auth/drive.appdata` ← **required**; search for “drive.appdata” or “See, edit, create and delete its own configuration data (Google Drive: drive.appdata)”.
+5. **Test users** (External + Testing status): add the Google account(s) that will sign in. While the app is unverified, only test users can authorize it.
+6. Save.
+
+> **Testing vs Production:** in *Testing* mode, Google refresh tokens expire after **7 days** and only test users can sign in. For a public launch you must submit the app for **verification** (sensitive scope `drive.appdata` requires it) and publish it to *Production*. For local development, Testing mode is fine.
+
+### 4. Create the OAuth 2.0 Client ID
+
+1. Open **APIs & Services → Credentials**: <https://console.cloud.google.com/apis/credentials>
+2. **Create Credentials → OAuth client ID**.
+3. Application type: **Web application**.
+4. Name: `MyCloud Web Client`.
+5. **Authorized JavaScript origins** (optional, server-side flow doesn't need them, but harmless):
+   ```
+   http://localhost:5173
+   ```
+6. **Authorized redirect URIs** — this must match `GOOGLE_REDIRECT_URI` **exactly**:
+   ```
+   http://localhost:5000/api/auth/google/callback
+   ```
+7. Click **Create** and copy the **Client ID** and **Client Secret**.
+
+### 5. Fill in `.env`
+
+```bash
+cp .env.example .env
+```
+
+```dotenv
+GOOGLE_CLIENT_ID=123456789012-abcdefgh.apps.googleusercontent.com
+GOOGLE_CLIENT_SECRET=GOCSPX-xxxxxxxxxxxxxxxxxxx
+GOOGLE_REDIRECT_URI=http://localhost:5000/api/auth/google/callback
+FRONTEND_URL=http://localhost:5173
+SESSION_SECRET=<generate one — see below>
+NODE_ENV=development
+```
+
+Generate a strong `SESSION_SECRET`:
+
+```bash
+node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"
+```
+
+> `.env` is git-ignored. Never commit it. The backend fails fast in production if `SESSION_SECRET` is missing, and Google sign-in is disabled (with a clear message) until the Google credentials are set.
+
+---
+
+## Install & run
+
+```bash
+# 1. Install root, backend and frontend dependencies
+npm run install:all
+
+# 2. Start both servers (API on :5000, web on :5173, /api proxied)
+npm run dev
+```
+
+Open <http://localhost:5173> and click **Continue with Google**.
+
+Other commands:
+
+```bash
+npm test              # Backend test suite (token crypto + full mocked OAuth/Drive flow)
+npm run build         # Build the frontend to frontend/dist
+npm start             # NODE_ENV=production: backend serves frontend/dist (single-origin)
+```
+
+### Production deployment
+
+Set `NODE_ENV=production`, configure the production `GOOGLE_REDIRECT_URI` (e.g. `https://app.example.com/api/auth/google/callback`) **both** in `.env` and as an Authorized Redirect URI in Google Cloud Console, set `FRONTEND_URL` accordingly, and ensure the site is served over **HTTPS** (cookies are `Secure` in production). The Express server will serve `frontend/dist` with SPA fallback when it exists — one deployable unit, no separate web server required (any reverse proxy such as nginx also works in front of it).
+
+---
+
+## How authentication works
+
+1. `GET /api/auth/google` generates a random **state** (CSRF) and a **PKCE** `code_verifier`/`code_challenge` pair, signs them with `SESSION_SECRET` (HMAC-SHA256), stores the signed payload in an HTTP-only `mycloud_oauth_state` cookie (10-minute TTL), and redirects to Google's consent page with `access_type=offline&prompt=consent` (guarantees a refresh token) and the `drive.appdata` scope.
+2. Google redirects back to `/api/auth/google/callback?code=…&state=…`. The backend **verifies the state** against the signed cookie (and rejects on mismatch/expiry/replay), then **exchanges the code** for tokens server-to-server with the PKCE verifier and the client secret. The secret never leaves the server.
+3. The returned **`id_token` is verified**: RS256 signature against Google's JWKS (`/.well-known` certs, cached 1 h), plus `iss`, `aud` (must equal `GOOGLE_CLIENT_ID`), and `exp` checks.
+4. A session object `{ sid, user, tokens, csrfToken, createdAt }` is **AES-256-GCM encrypted** into the `mycloud_session` HTTP-only cookie (SameSite=Lax, Secure in production, 7-day TTL). A separate `mycloud_csrf` cookie carries the double-submit CSRF token required on every POST.
+5. Redirect to `/dashboard`.
+6. All `/api/storage/*` routes pass through `requireAuth`: session decrypted & validated, access token refreshed when within 60 s of expiry, and — on `invalid_grant` — the session is destroyed with a specific `GOOGLE_AUTHORIZATION_REVOKED` code so the UI can say “please sign in again”.
+7. **Logout** clears cookies and revokes the session id (in-memory denylist) — idempotent. **Disconnect** additionally calls Google's `/revoke` endpoint (preferring the refresh token), then clears everything. Your Drive files are **not** deleted.
+
+## How storage works (`profile.json`)
+
+- On first dashboard load, `GET /api/storage/profile` lists files named `profile.json` inside `spaces=appDataFolder` (the *only* Drive space the token can see). If none exists, it **creates one** with your verified identity (`sub`, `email`, name, picture) plus `createdAt`/`updatedAt`, via a single multipart upload.
+- If one exists, it's returned. If several exist (e.g., created concurrently), the **oldest** is used deterministically — duplicates are reported to the UI, **never silently deleted**.
+- Created files are tagged with `appProperties.mycloudGoogleSub` = your Google `sub`, permanently associating the file with your account.
+- `POST /api/storage/profile` merges a strict allow-list (`name`, `givenName`, `familyName`, `picture`, `notes`) with length/format validation and persists via a media-upload `PATCH`. Identity fields (`googleSub`, `email`) always come from the session, never the file.
+- A unique `googleSub` is stored in every profile; a mismatch is treated as an error, never as the other user's data. Since `appDataFolder` is per-account by Google's design, cross-account access is impossible without the correct account's consent.
+
+---
+
+## API reference
+
+| Method | Path                      | Auth        | Description                                   |
+| ------ | ------------------------- | ----------- | --------------------------------------------- |
+| GET    | `/api/health`             | public      | Liveness + whether OAuth is configured        |
+| GET    | `/api/auth/google`        | public      | 302 → Google consent (state + PKCE)           |
+| GET    | `/api/auth/google/callback` | public    | OAuth redirect target; sets session cookies   |
+| GET    | `/api/auth/me`            | cookie      | `{ authenticated, user, storage: { connected } }`; refreshes expired tokens |
+| POST   | `/api/auth/logout`        | cookie+CSRF | End session (idempotent)                      |
+| POST   | `/api/auth/disconnect`    | cookie+CSRF | Revoke Google grant + end session             |
+| GET    | `/api/storage/profile`    | required    | Read `profile.json`; creates it on first use  |
+| POST   | `/api/storage/profile`    | required    | Merge & persist profile fields                |
+| GET    | `/api/storage/files`      | required    | List files in your App Data Folder            |
+
+All storage routes return JSON errors as `{ "error": { "code", "message" } }` and never leak tokens or internals.
+
+---
+
+## Error handling
+
+| Situation                              | Behavior                                             |
+| -------------------------------------- | ---------------------------------------------------- |
+| User denies consent                    | Redirect to `/login?error=access_denied` (friendly)  |
+| OAuth callback state mismatch/expiry   | `/login?error=invalid_state`                         |
+| Token exchange rejected by Google      | `/login?error=token_exchange_failed`                 |
+| id_token fails JWKS/claims checks      | `/login?error=identity_verification_failed`          |
+| Session cookie missing/tampered/expired| Cleared; API returns `401 SESSION_EXPIRED`           |
+| Refresh token revoked (`invalid_grant`)| Session destroyed; `401 GOOGLE_AUTHORIZATION_REVOKED` |
+| Drive API 403 appdata permission       | Specific message to disconnect & re-authorize         |
+| Drive unreachable / Google 5xx / quota | `502 GOOGLE_UNAVAILABLE`-style message, retry hint   |
+| `profile.json` missing                | Auto-created on first use                            |
+| `profile.json` corrupted              | `502 PROFILE_UNREADABLE` with a clear message        |
+| CSRF token mismatch                    | `403 CSRF_INVALID`                                   |
+| 6th+ auth request in 5 min            | `429 RATE_LIMITED`                                   |
+
+Friendly messages are mapped in `frontend/src/lib/api.js` (`friendlyAuthError`) and on the login page.
+
+---
+
+## Security notes
+
+- **No secrets in the frontend.** `GOOGLE_CLIENT_SECRET` and tokens exist only in the backend process environment.
+- **Cookie flags:** `HttpOnly` (session + OAuth state), `Secure` (production), `SameSite=Lax`, `Path=/`, capped at 7 days / 10 minutes.
+- **CSRF:** state-changing routes require an `X-CSRF-Token` header matching the session-bound double-submit value (compared with `timingSafeEqual`).
+- **Open-redirect safety:** post-OAuth redirects only target the configured `FRONTEND_URL`.
+- **Session denylist:** logged-out session IDs are rejected until natural expiry (no external store needed).
+- **Headers:** helmet CSP (self-only scripts, Google avatar hosts whitelisted), `nosniff`, frame denial, referrer policy.
+- **Least privilege:** only `drive.appdata` + identity scopes; nothing else is requested or requested “just in case”.
+- **No token logging.** Errors log codes/messages, never credentials.
+- Dependencies are pinned via lockfiles; `npm audit` reports for the tree are clean of known issues at write time (verify on update).
+
+---
+
+## Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| `redirect_uri_mismatch` on the consent page | The URI in Google Cloud Console → Credentials must match `GOOGLE_REDIRECT_URI` **exactly** (scheme, host, port, path). |
+| `access_blocked: This app isn't verified` | You must either add every signing-in account as a **Test user** on the OAuth consent screen, or complete Google verification. For local dev, Testing + test users. |
+| `Error 401: invalid_client` | Client ID/Secret wrong, or copied with trailing whitespace — re-copy into `.env`. |
+| Sign-in works but profile never appears | Ensure the **Drive API is enabled** and the `drive.appdata` scope is on the consent screen; if you changed scopes, **disconnect** (or use Google “Remove access”) and sign in again to re-consent. |
+| “Your Google authorization is no longer valid” after a week | Testing-mode refresh tokens expire in 7 days — sign in again (or publish the app to Production). |
+| 403 on storage endpoints | You revoked `drive.appdata` at myaccount.google.com/permissions — sign in again to re-grant. |
+| Cookies not set behind a proxy | Set `NODE_ENV=production` (cookies become `Secure`) **and serve HTTPS**; don't terminate TLS at a proxy that strips `X-Forwarded-Proto` without setting `trust proxy` (already enabled in production). |
+
+---
+
+## What “disconnect” does — precisely
+
+1. Requires an authenticated session + valid CSRF token.
+2. Calls Google's revocation endpoint with the refresh token (falls back to access token; treats `invalid_token` as already-revoked success).
+3. Clears the encrypted session and CSRF cookies; the session id is denied.
+4. **Does not delete** your Drive files. To remove them: visit Google Drive (App Data files are hidden from the normal UI — use [Google’s Drive API explorer](https://developers.google.com/drive/api/v3/reference/files/list) with `spaces=appDataFolder`, or revoke + let MyCloud recreate) or just delete `profile.json` via any Drive API client.
+5. Redirects to the login page with a confirmation.
+
+---
+
+## Credentials checklist for the app owner
+
+To take MyCloud from “runs locally, shows a friendly ‘not configured’ screen” to fully working, you must provide:
+
+1. **`GOOGLE_CLIENT_ID`** — Google Cloud Console → APIs & Services → Credentials → your OAuth 2.0 Web client.
+2. **`GOOGLE_CLIENT_SECRET`** — shown alongside the client (or downloadable as JSON).
+3. **`SESSION_SECRET`** — any high-entropy random string (command in the `.env` section above).
+4. **Drive API enabled** and the **`drive.appdata` scope** on the consent screen; your Google account added as a **test user** (until the app is verified/published).
+5. **Authorized redirect URI** `http://localhost:5000/api/auth/google/callback` (dev) or your production callback URL, registered on the same OAuth client.
+
+Nothing else is required. No database to provision, no API keys beyond Google's, no storage accounts.

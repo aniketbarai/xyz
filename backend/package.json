@@ -1,0 +1,22 @@
+{
+  "name": "mycloud-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "MyCloud Express API — Google OAuth 2.0 and Drive appDataFolder storage",
+  "scripts": {
+    "dev": "node --watch src/server.js",
+    "start": "node src/server.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "helmet": "^8.1.0"
+  },
+  "devDependencies": {
+    "supertest": "^7.1.0"
+  }
+}

@@ -1,0 +1,334 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+
+// --- Environment must be set before importing application modules ----------
+process.env.NODE_ENV = 'development';
+process.env.PORT = '0';
+process.env.GOOGLE_CLIENT_ID = 'test-client-id.apps.googleusercontent.com';
+process.env.GOOGLE_CLIENT_SECRET = 'test-client-secret';
+process.env.GOOGLE_REDIRECT_URI = 'http://localhost:5000/api/auth/google/callback';
+process.env.FRONTEND_URL = 'http://localhost:5173';
+process.env.SESSION_SECRET = 'integration-test-session-secret-0123456789abcdef';
+
+const { httpClient } = await import('../src/services/http.client.js');
+
+// --- Test IdP material: a throwaway RSA keypair standing in for Google -----
+const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+const publicJwk = publicKey.export({ format: 'jwk' });
+publicJwk.kid = 'test-key-1';
+publicJwk.alg = 'RS256';
+publicJwk.use = 'sig';
+
+function base64url(input) {
+  return Buffer.from(input).toString('base64url');
+}
+
+function signIdToken(claims) {
+  const header = base64url(JSON.stringify({ alg: 'RS256', kid: 'test-key-1', typ: 'JWT' }));
+  const payload = base64url(JSON.stringify(claims));
+  const signature = crypto
+    .sign('RSA-SHA256', Buffer.from(`${header}.${payload}`), privateKey)
+    .toString('base64url');
+  return `${header}.${payload}.${signature}`;
+}
+
+function fakeResponse(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => body,
+    text: async () => JSON.stringify(body),
+  };
+}
+
+// --- Mock Drive state (stands in for the user's App Data Folder) -----------
+let storedProfile = null;
+
+const IDENTITY = {
+  sub: 'google-sub-123',
+  email: 'ada@example.com',
+  email_verified: true,
+  name: 'Ada Lovelace',
+  given_name: 'Ada',
+  family_name: 'Lovelace',
+  picture: 'https://lh3.googleusercontent.com/a/ada',
+};
+
+const calls = [];
+
+const mockRequest = async (url, options = {}) => {
+  const method = (options.method || 'GET').toUpperCase();
+  calls.push(`${method} ${url}`);
+
+  // OAuth token endpoint
+  if (url === 'https://oauth2.googleapis.com/token' && method === 'POST') {
+    const params = new URLSearchParams(options.body);
+    if (params.get('grant_type') === 'authorization_code') {
+      return fakeResponse(200, {
+        access_token: 'test-access-token',
+        refresh_token: 'test-refresh-token',
+        expires_in: 3600,
+        scope: 'openid email profile https://www.googleapis.com/auth/drive.appdata',
+        token_type: 'Bearer',
+        id_token: signIdToken({
+          iss: 'https://accounts.google.com',
+          aud: process.env.GOOGLE_CLIENT_ID,
+          sub: IDENTITY.sub,
+          email: IDENTITY.email,
+          email_verified: true,
+          name: IDENTITY.name,
+          given_name: IDENTITY.given_name,
+          family_name: IDENTITY.family_name,
+          picture: IDENTITY.picture,
+          iat: Math.floor(Date.now() / 1000),
+          exp: Math.floor(Date.now() / 1000) + 3600,
+        }),
+      });
+    }
+    if (params.get('grant_type') === 'refresh_token') {
+      if (params.get('refresh_token') === 'test-refresh-token') {
+        return fakeResponse(200, {
+          access_token: 'test-access-token-refreshed',
+          expires_in: 3600,
+          scope: 'openid email profile https://www.googleapis.com/auth/drive.appdata',
+        });
+      }
+      return fakeResponse(400, { error: 'invalid_grant' });
+    }
+  }
+
+  // Google JWKS
+  if (url === 'https://www.googleapis.com/oauth2/v3/certs') {
+    return fakeResponse(200, { keys: [publicJwk] });
+  }
+
+  // Token revocation
+  if (url === 'https://oauth2.googleapis.com/revoke' && method === 'POST') {
+    return fakeResponse(200, {});
+  }
+
+  // Drive: list files in appDataFolder
+  if (url.startsWith('https://www.googleapis.com/drive/v3/files?') && method === 'GET' && !url.includes('alt=media')) {
+    const files = storedProfile
+      ? [
+          {
+            id: 'drive-file-1',
+            name: 'profile.json',
+            mimeType: 'application/json',
+            size: String(Buffer.byteLength(JSON.stringify(storedProfile))),
+            createdTime: storedProfile.createdAt,
+            modifiedTime: storedProfile.updatedAt,
+            appProperties: { mycloudApp: 'mycloud', mycloudGoogleSub: IDENTITY.sub },
+          },
+        ]
+      : [];
+    return fakeResponse(200, { files });
+  }
+
+  // Drive: download media
+  if (url.includes('/drive/v3/files/drive-file-1') && url.includes('alt=media') && method === 'GET') {
+    return fakeResponse(200, storedProfile);
+  }
+
+  // Drive: create via multipart upload — persist exactly what was uploaded.
+  if (url.startsWith('https://www.googleapis.com/upload/drive/v3/files?') && method === 'POST') {
+    const blocks = [...String(options.body).matchAll(/\r\n\r\n(\{[\s\S]*?\})\r\n--/g)].map((m) =>
+      JSON.parse(m[1]),
+    );
+    storedProfile = blocks.find((block) => block.app === 'mycloud') || {};
+    return fakeResponse(200, { id: 'drive-file-1', name: 'profile.json' });
+  }
+
+  // Drive: update media content
+  if (url.includes('/upload/drive/v3/files/drive-file-1') && method === 'PATCH') {
+    const body = JSON.parse(options.body);
+    storedProfile = { ...storedProfile, ...body, updatedAt: new Date().toISOString() };
+    return fakeResponse(200, { id: 'drive-file-1', name: 'profile.json' });
+  }
+
+  throw new Error(`Unexpected outbound request in test mock: ${method} ${url}`);
+};
+
+let supertest;
+let app;
+let realRequest;
+
+before(async () => {
+  realRequest = httpClient.request;
+  httpClient.request = mockRequest;
+  ({ default: supertest } = await import('supertest'));
+  const mod = await import('../src/app.js');
+  app = mod.createApp();
+});
+
+after(() => {
+  httpClient.request = realRequest;
+});
+
+test('health probe works without authentication', async () => {
+  const res = await supertest(app).get('/api/health');
+  assert.equal(res.status, 200);
+  assert.equal(res.body.ok, true);
+  assert.equal(res.body.configured, true);
+});
+
+test('/api/auth/me is unauthenticated without a session', async () => {
+  const res = await supertest(app).get('/api/auth/me');
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body, { authenticated: false });
+});
+
+test('Google start redirects to Google with PKCE + state', async () => {
+  const res = await supertest(app).get('/api/auth/google');
+  assert.equal(res.status, 302);
+  const location = new URL(res.headers.location);
+  assert.equal(location.origin + location.pathname, 'https://accounts.google.com/o/oauth2/v2/auth');
+  assert.equal(location.searchParams.get('client_id'), process.env.GOOGLE_CLIENT_ID);
+  assert.equal(location.searchParams.get('code_challenge_method'), 'S256');
+  assert.equal(location.searchParams.get('response_type'), 'code');
+  assert.match(location.searchParams.get('scope'), /drive\.appdata/);
+  assert.match(location.searchParams.get('scope'), /openid/);
+  assert.equal(res.headers['set-cookie'].some((c) => c.startsWith('mycloud_oauth_state=')), true);
+});
+
+/** Runs the full simulated OAuth dance and returns session cookies. */
+async function signIn() {
+  const start = await supertest(app).get('/api/auth/google');
+  const state = new URL(start.headers.location).searchParams.get('state');
+  const stateCookie = (start.headers['set-cookie'] || [])
+    .map((c) => c.split(';')[0])
+    .find((c) => c.startsWith('mycloud_oauth_state='));
+
+  const callback = await supertest(app)
+    .get(`/api/auth/google/callback?code=fake-auth-code&state=${state}`)
+    .set('Cookie', stateCookie);
+
+  assert.equal(callback.status, 302, 'callback redirects');
+  assert.equal(new URL(callback.headers.location).pathname, '/dashboard');
+
+  const jar = (callback.headers['set-cookie'] || []).map((c) => c.split(';')[0]);
+  const session = jar.find((c) => c.startsWith('mycloud_session='));
+  const csrf = jar.find((c) => c.startsWith('mycloud_csrf='));
+  assert.ok(session, 'session cookie set');
+  assert.ok(csrf, 'csrf cookie set');
+  return { cookie: [session, csrf].join('; '), csrfToken: csrf.split('=')[1] };
+}
+
+test('full OAuth callback issues a session and /me verifies it', async () => {
+  const { cookie } = await signIn();
+
+  const meRes = await supertest(app).get('/api/auth/me').set('Cookie', cookie);
+  assert.equal(meRes.status, 200);
+  assert.equal(meRes.body.authenticated, true);
+  assert.equal(meRes.body.user.email, IDENTITY.email);
+  assert.equal(meRes.body.user.givenName, 'Ada');
+  assert.equal(meRes.body.storage.connected, true);
+});
+
+test('OAuth callback rejects a forged state', async () => {
+  const res = await supertest(app).get(
+    '/api/auth/google/callback?code=fake&state=attacker-state',
+  );
+  assert.equal(res.status, 302);
+  assert.match(res.headers.location, /error=invalid_state/);
+});
+
+test('OAuth callback maps access_denied to a friendly error redirect', async () => {
+  const res = await supertest(app).get('/api/auth/google/callback?error=access_denied');
+  assert.equal(res.status, 302);
+  assert.match(res.headers.location, /error=access_denied/);
+});
+
+test('storage profile is created on first use, then read back', async () => {
+  storedProfile = null; // simulate a brand-new app data folder
+  const { cookie } = await signIn();
+
+  const first = await supertest(app).get('/api/storage/profile').set('Cookie', cookie);
+  assert.equal(first.status, 200);
+  assert.equal(first.body.created, true);
+  assert.equal(first.body.profile.googleSub, IDENTITY.sub);
+  assert.equal(first.body.profile.email, IDENTITY.email);
+
+  const second = await supertest(app).get('/api/storage/profile').set('Cookie', cookie);
+  assert.equal(second.status, 200);
+  assert.equal(second.body.created, false);
+});
+
+test('profile update merges notes and persists', async () => {
+  storedProfile = null;
+  const { cookie, csrfToken } = await signIn();
+
+  const res = await supertest(app)
+    .post('/api/storage/profile')
+    .set('Cookie', cookie)
+    .set('X-CSRF-Token', decodeURIComponent(csrfToken))
+    .send({ notes: 'hello from mycloud' });
+
+  assert.equal(res.status, 200);
+  assert.equal(res.body.profile.notes, 'hello from mycloud');
+  assert.equal(res.body.profile.googleSub, IDENTITY.sub);
+
+  const readBack = await supertest(app).get('/api/storage/profile').set('Cookie', cookie);
+  assert.equal(readBack.body.profile.notes, 'hello from mycloud');
+});
+
+test('profile update rejects invalid payloads', async () => {
+  const { cookie, csrfToken } = await signIn();
+  const res = await supertest(app)
+    .post('/api/storage/profile')
+    .set('Cookie', cookie)
+    .set('X-CSRF-Token', decodeURIComponent(csrfToken))
+    .send({ notes: 42 });
+  assert.equal(res.status, 400);
+  assert.equal(res.body.error.code, 'PROFILE_VALIDATION');
+});
+
+test('state-changing routes without a CSRF token are rejected', async () => {
+  const { cookie } = await signIn();
+  const res = await supertest(app)
+    .post('/api/storage/profile')
+    .set('Cookie', cookie)
+    .send({ notes: 'no token' });
+  assert.equal(res.status, 403);
+  assert.equal(res.body.error.code, 'CSRF_INVALID');
+});
+
+test('storage routes require authentication', async () => {
+  const res = await supertest(app).get('/api/storage/profile');
+  assert.equal(res.status, 401);
+  assert.equal(res.body.error.code, 'SESSION_EXPIRED');
+});
+
+test('logout clears the session and blocks reuse of the cookie', async () => {
+  const { cookie, csrfToken } = await signIn();
+
+  const out = await supertest(app)
+    .post('/api/auth/logout')
+    .set('Cookie', cookie)
+    .set('X-CSRF-Token', decodeURIComponent(csrfToken));
+  assert.equal(out.status, 200);
+
+  const meRes = await supertest(app).get('/api/auth/me').set('Cookie', cookie);
+  assert.equal(meRes.body.authenticated, false);
+});
+
+test('disconnect revokes the grant and ends the session', async () => {
+  const { cookie, csrfToken } = await signIn();
+
+  const res = await supertest(app)
+    .post('/api/auth/disconnect')
+    .set('Cookie', cookie)
+    .set('X-CSRF-Token', decodeURIComponent(csrfToken));
+  assert.equal(res.status, 200);
+  assert.equal(res.body.googleRevoked, true);
+
+  const meRes = await supertest(app).get('/api/auth/me').set('Cookie', cookie);
+  assert.equal(meRes.body.authenticated, false);
+});
+
+test('no outbound call ever used a full-drive scope', async () => {
+  // The app must never request or use anything beyond drive.appdata.
+  const all = calls.join('\n');
+  assert.ok(!/auth\/drive(?!\.appdata)/.test(all), 'no full Drive scope requested');
+});
