@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import Logo from '../components/Logo.jsx';
 import Spinner from '../components/Spinner.jsx';
 import ConfirmModal from '../components/ConfirmModal.jsx';
+import RecordsPanel from '../components/RecordsPanel.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { api, ApiError } from '../lib/api.js';
 
@@ -176,7 +177,7 @@ export default function Dashboard() {
 
       <main className="mx-auto max-w-3xl px-4 pb-24 pt-10 sm:px-6 sm:pt-14">
         <h1 className="text-3xl font-semibold tracking-tight text-ink sm:text-4xl">
-          Welcome back, {user?.givenName || user?.name?.split(' ')[0] || 'there'}!
+          Welcome, {user?.givenName || user?.name?.split(' ')[0] || 'there'}!
         </h1>
         <p className="mt-2 text-base text-ink-soft">
           Your Google account is successfully connected.
@@ -240,6 +241,8 @@ export default function Dashboard() {
             </div>
           </dl>
         </section>
+
+        <RecordsPanel onToast={showToast} />
 
         {/* Stored profile + notes */}
         <section
