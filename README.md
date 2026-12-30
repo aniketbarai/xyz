@@ -83,7 +83,8 @@ MyCloud is a personal storage space powered by your Google account. Sign in with
 │   │   │   ├── records.service.js # records.json CRUD + ETag concurrency
 │   │   │   ├── appDataFile.service.js  # Shared App Data Folder IO (list/get/create/update)
 │   │   │   ├── appDataLock.service.js  # Per-account serialization for folder writes
-│   │   │   └── backup.service.js  # Google Drive Storage page: status, verify, backup
+│   │   │   ├── backup.service.js  # Google Drive Storage page: status, verify, backup
+│   │   │   └── storageQuota.service.js   # about?fields=user,storageQuota + App Data byte totals
 │   │   ├── middleware/
 │   │   │   ├── session.js     # Decrypt cookie-bound session
 │   │   │   ├── requireAuth.js # Session validation + token refresh
@@ -336,6 +337,34 @@ The OAuth flow already requests `access_type=offline&prompt=consent&include_gran
 
 Refresh-token exchanges never assume scopes Google did not report: the scope is taken from Google’s token response verbatim.
 
+### Storage meters — account quota vs CRM App Data
+
+The page shows **two different measurements on purpose**. Mixing them produces nonsense, so the UI keeps them in separate cards.
+
+**Card 1 — Google Account Storage** (via `GET /drive/v3/about?fields=user,storageQuota`):
+
+- Displays account-wide `used = storageQuota.usage`, `total = storageQuota.limit`, `remaining = limit − usage`, and `usagePercent = usage / limit × 100`.
+- All quota numbers arrive as int64 strings and are converted to bytes (numbers, safe up to 2^53 ≈ 9 PB).
+- Accounts with **unlimited storage omit `limit`**; in that case the percentage is never computed or shown ("Unlimited" is displayed instead). A zero or missing limit is handled the same way.
+- Also shows `usageInDrive` and `usageInDriveTrash` for context.
+- The bar is green below 75%, amber from 75%, red from 90%, and animates smoothly.
+
+**Card 2 — Wedding CRM App Data** (via `files.list` with `spaces=appDataFolder`, `pageSize=1000`, fully paginated):
+
+- Sums the **actual sizes** of every file in your App Data Folder: `totalBytes`, file count, and the combined size of `crm-backup.json` (`backupBytes`) vs other MyCloud files.
+- Shown as a segmented meter of exact bytes — deliberately **not** as a percentage of account quota.
+- Also shows the time of the last successful backup (from `backup-status.json`).
+- Empty folders, zero-byte files and read failures are handled explicitly.
+
+Backend behaviour of `GET /api/backup/storage`:
+
+- Uses only the caller’s access token (refreshed by `requireAuth`); never shared credentials; no token reaches the frontend.
+- Account and App Data sections are resolved independently — if Google refuses the quota call (e.g. `403` on `about`), only that card degrades and returns `{ error: { code: 'ABOUT_FORBIDDEN', … } }`; your files and backups are unaffected. A files-list failure degrades only the App Data card.
+- A real HTTP 401 bubbles up so the frontend signs you out / re-authenticates as usual.
+- The page refetches on load, on **Refresh Storage**, and automatically after **Backup Now** / **Check Drive Storage** (same refresh cycle), and after reconnecting Google Drive (full OAuth re-entry refetches on arrival).
+
+---
+
 ### Multi-user guarantees
 
 - Every Drive call uses the **caller’s own access token**; files are resolved only inside `spaces=appDataFolder` of that account.
@@ -365,6 +394,7 @@ Refresh-token exchanges never assume scopes Google did not report: the scope is 
 | GET    | `/api/backup/status`      | required    | Storage + backup status for `/settings/google-drive` |
 | POST   | `/api/backup/check`       | required    | Re-list the App Data Folder and re-verify `crm-backup.json` |
 | GET    | `/api/backup/files`       | required    | Metadata table of App Data Folder files        |
+| GET    | `/api/backup/storage`     | required    | Account quota (about) + exact App Data byte totals |
 | POST   | `/api/backup/now`         | required    | Collect CRM data → upload `crm-backup.json` → download & SHA-256 verify |
 
 Record mutations require an `X-CSRF-Token` header, like all other state-changing routes. Errors return `{ "error": { "code", "message" } }` and never leak tokens or internals.
@@ -387,6 +417,9 @@ Record mutations require an `X-CSRF-Token` header, like all other state-changing
 12. Open **View Stored Files**; every file must show real sizes, dates and IDs — nothing hardcoded.
 13. Logout, sign in with **Account B**, open **Google Drive Storage**: it must show an empty folder / `Not configured`. Account B must never see Account A’s `crm-backup.json`.
 14. In Google Cloud Console, add a third (throwaway) OAuth client or temporarily remove the `drive.appdata` scope grant via [myaccount.google.com/permissions](https://myaccount.google.com/permissions) for Account A; reload the page — it must show the **Reauthorize Google** banner, and **Backup Now** must be blocked until you reauthorize.
+15. Check the **Google Account Storage** card: used/total/remaining and percentage must match [drive.google.com → Storage](https://drive.google.com) for that account.
+16. Check the **Wedding CRM App Data** card: `Total CRM backup storage` must equal the sum of the sizes in **View Stored Files**; `Stored files` must match its row count; `Last successful backup` must match the backup status.
+17. Click **Refresh Storage** — both cards must refetch, and the percentage must move if you upload or delete Drive files elsewhere and refresh again.
 
 ## Error handling
 
@@ -410,6 +443,9 @@ Record mutations require an `X-CSRF-Token` header, like all other state-changing
 | Drive unreachable / Google 5xx / quota | `502 DRIVE_UNREACHABLE` / `GOOGLE_UNAVAILABLE` with a retry hint |
 | Drive API not enabled in the project   | `403 GOOGLE_ACCESS_DENIED` with an actionable message |
 | App Data Folder empty                  | `backupStatus: not_configured`, empty-state UI with **Backup Now** CTA |
+| `about` quota refused (`403`)           | Storage page keeps working; only Card 1 shows “Quota could not be read” with a retry |
+| Unlimited storage account               | Card 1 shows bytes used with “Unlimited” instead of a percentage |
+| Files-list failure during storage read  | Only Card 2 degrades; Card 1 still renders |
 
 Friendly messages are mapped in `frontend/src/lib/api.js` (`friendlyAuthError`) and on the login page.
 

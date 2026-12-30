@@ -71,8 +71,23 @@ let backupEtag = 1;
 let statusEtag = 1;
 let tokenScope = 'openid email profile https://www.googleapis.com/auth/drive.appdata';
 let corruptBackupDownload = false;
+let aboutQuota = {
+  limit: '40000000000',
+  usage: '16000000000',
+  usageInDrive: '15000000000',
+  usageInDriveTrash: '1000000000',
+};
+let aboutForbidden = false;
+let listFails = false;
 
 const FULL_SCOPE = 'openid email profile https://www.googleapis.com/auth/drive.appdata';
+
+const DEFAULT_QUOTA = {
+  limit: '40000000000',
+  usage: '16000000000',
+  usageInDrive: '15000000000',
+  usageInDriveTrash: '1000000000',
+};
 
 function resetDriveState() {
   storedProfile = null;
@@ -85,6 +100,9 @@ function resetDriveState() {
   statusEtag = 1;
   tokenScope = FULL_SCOPE;
   corruptBackupDownload = false;
+  aboutQuota = { ...DEFAULT_QUOTA };
+  aboutForbidden = false;
+  listFails = false;
 }
 
 const IDENTITY = {
@@ -153,12 +171,33 @@ const mockRequest = async (url, options = {}) => {
     return fakeResponse(200, {});
   }
 
+  // Drive: account-wide quota (about)
+  if (url.startsWith('https://www.googleapis.com/drive/v3/about?') && method === 'GET') {
+    if (aboutForbidden) {
+      return fakeResponse(403, {
+        error: {
+          errors: [{ reason: 'insufficientPermissions' }],
+          message: 'Insufficient Permission',
+        },
+      });
+    }
+    return fakeResponse(200, {
+      user: { emailAddress: IDENTITY.email, kind: 'drive#about' },
+      storageQuota: aboutQuota,
+    });
+  }
+
   // Drive: list files in appDataFolder
   if (
     url.startsWith('https://www.googleapis.com/drive/v3/files?') &&
     method === 'GET' &&
     !url.includes('alt=media')
   ) {
+    if (listFails) {
+      return fakeResponse(500, {
+        error: { errors: [{ reason: 'backendError' }], message: 'Backend Error' },
+      });
+    }
     const parsed = new URL(url);
     const query = parsed.searchParams.get('q') || '';
     const wants = (name) => !query || query.includes(`'${name}'`);
@@ -585,4 +624,114 @@ test('a backup from another Google account cannot be verified for this user', as
   assert.equal(res.status, 200);
   assert.equal(res.body.backupStatus, 'failed');
   assert.equal(res.body.backupVerification.error.code, 'BACKUP_ACCOUNT_MISMATCH');
+});
+
+test('storage overview requires authentication', async () => {
+  const res = await supertest(app).get('/api/backup/storage');
+  assert.equal(res.status, 401);
+  assert.equal(res.body.error.code, 'SESSION_EXPIRED');
+});
+
+test('storage overview computes account quota and exact app data size', async () => {
+  resetDriveState();
+  const { cookie, csrfToken } = await signIn();
+
+  // Seed CRM data: profile + one record + a verified backup.
+  await supertest(app).get('/api/storage/profile').set('Cookie', cookie);
+  await supertest(app)
+    .post('/api/records')
+    .set('Cookie', cookie)
+    .set('X-CSRF-Token', csrfHeader(csrfToken))
+    .send({
+      fullName: 'Ada Lovelace',
+      email: 'ada@example.com',
+      mobile: '9876543210',
+      notes: 'storage test',
+    });
+  await supertest(app)
+    .post('/api/backup/now')
+    .set('Cookie', cookie)
+    .set('X-CSRF-Token', csrfHeader(csrfToken));
+
+  const res = await supertest(app).get('/api/backup/storage').set('Cookie', cookie);
+  assert.equal(res.status, 200);
+
+  const { account, appData, fetchedAt } = res.body;
+  assert.ok(fetchedAt);
+  assert.equal(account.emailAddress, IDENTITY.email);
+  assert.equal(account.limitBytes, 40000000000);
+  assert.equal(account.usageBytes, 16000000000);
+  assert.equal(account.usageInDriveBytes, 15000000000);
+  assert.equal(account.usageInDriveTrashBytes, 1000000000);
+  assert.equal(account.remainingBytes, 24000000000);
+  assert.equal(account.usagePercent, 40);
+  assert.equal(account.unlimited, false);
+
+  // App Data Folder must carry exactly what exists, and nothing else.
+  assert.equal(appData.totalFiles, 4); // profile.json, records.json, crm-backup.json, backup-status.json
+  const expectedBackup = Buffer.byteLength(JSON.stringify(storedBackup));
+  assert.equal(appData.backupBytes, expectedBackup);
+  assert.ok(appData.totalBytes >= appData.backupBytes);
+  assert.ok(appData.totalBytes > 0);
+});
+
+test('unlimited storage omits the percentage instead of inventing one', async () => {
+  resetDriveState();
+  aboutQuota = {
+    usage: '123456789',
+    usageInDrive: '100000000',
+    usageInDriveTrash: '23456789',
+    // no `limit` — unlimited accounts omit it
+  };
+  const { cookie } = await signIn();
+
+  const res = await supertest(app).get('/api/backup/storage').set('Cookie', cookie);
+  assert.equal(res.status, 200);
+  assert.equal(res.body.account.limitBytes, null);
+  assert.equal(res.body.account.usageBytes, 123456789);
+  assert.equal(res.body.account.remainingBytes, null);
+  assert.equal(res.body.account.usagePercent, null);
+  assert.equal(res.body.account.unlimited, true);
+});
+
+test('zero usage renders as zero percent, not NaN or Infinity', async () => {
+  resetDriveState();
+  aboutQuota = { limit: '40000000000', usage: '0', usageInDrive: '0', usageInDriveTrash: '0' };
+  const { cookie } = await signIn();
+
+  const res = await supertest(app).get('/api/backup/storage').set('Cookie', cookie);
+  assert.equal(res.status, 200);
+  assert.equal(res.body.account.usagePercent, 0);
+  assert.equal(res.body.account.remainingBytes, 40000000000);
+});
+
+test('a refused quota call degrades only the account card', async () => {
+  resetDriveState();
+  aboutForbidden = true;
+  const { cookie, csrfToken } = await signIn();
+
+  await supertest(app).get('/api/storage/profile').set('Cookie', cookie);
+  await supertest(app)
+    .post('/api/backup/now')
+    .set('Cookie', cookie)
+    .set('X-CSRF-Token', csrfHeader(csrfToken));
+
+  const res = await supertest(app).get('/api/backup/storage').set('Cookie', cookie);
+  assert.equal(res.status, 200);
+  assert.equal(res.body.account.error.code, 'ABOUT_FORBIDDEN');
+  assert.ok(res.body.account.error.message.length > 0);
+  // The CRM App Data card must still work off the files list.
+  assert.equal(res.body.appData.totalFiles, 3); // profile.json, crm-backup.json, backup-status.json
+  assert.ok(res.body.appData.totalBytes > 0);
+});
+
+test('a files-list failure degrades only the App Data card', async () => {
+  resetDriveState();
+  listFails = true;
+  const { cookie } = await signIn();
+
+  const res = await supertest(app).get('/api/backup/storage').set('Cookie', cookie);
+  assert.equal(res.status, 200);
+  assert.equal(res.body.account.usagePercent, 40);
+  assert.equal(res.body.appData.error.code, 'GOOGLE_UNAVAILABLE');
 });
