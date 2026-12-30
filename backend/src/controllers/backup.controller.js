@@ -5,6 +5,7 @@ import {
   backupNow,
   driveScopeMissingStatus,
 } from '../services/backup.service.js';
+import { getDriveStorageOverview } from '../services/storageQuota.service.js';
 import { hasDriveAppDataScope } from '../services/oauth.service.js';
 import { AppError } from '../utils/errors.js';
 
@@ -52,6 +53,21 @@ export async function checkStorage(req, res, next) {
   try {
     assertDriveScope(req);
     const result = await checkDriveStorage(req.session.tokens.access_token, identity(req));
+    return res.json(result);
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/**
+ * GET /api/backup/storage — account-wide quota (about?fields=user,storageQuota)
+ * and the authenticated user's exact App Data Folder size (paginated files
+ * list). Sections resolve independently; a refused About call degrades that
+ * card only. HTTP 401 always bubbles up for frontend re-auth.
+ */
+export async function getStorage(req, res, next) {
+  try {
+    const result = await getDriveStorageOverview(req.session.tokens.access_token);
     return res.json(result);
   } catch (error) {
     return next(error);

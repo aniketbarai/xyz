@@ -56,15 +56,101 @@ function Badge({ meta }) {
   );
 }
 
-function StatTile({ label, value, hint }) {
+function toneClasses(percent) {
+  if (percent === null || percent === undefined) {
+    return { bar: 'bg-neutral-300', text: 'text-ink-soft' };
+  }
+  if (percent >= 90) return { bar: 'bg-red-500', text: 'text-red-600' };
+  if (percent >= 75) return { bar: 'bg-amber-500', text: 'text-amber-700' };
+  return { bar: 'bg-emerald-500', text: 'text-emerald-700' };
+}
+
+/** Quota bar for Card 1. Never shows a fabricated percentage. */
+function AccountUsageBar({ percent, unlimited }) {
+  const tone = toneClasses(percent);
+  const value = unlimited ? 100 : percent;
   return (
-    <div className="rounded-xl border border-line bg-canvas p-4">
-      <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-neutral-400">
-        {label}
-      </p>
-      <p className="mt-1.5 text-lg font-semibold tracking-tight text-ink">{value}</p>
-      {hint && <p className="mt-1 text-[11px] leading-4 text-ink-soft">{hint}</p>}
+    <div
+      role="progressbar"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={value === null || value === undefined ? 0 : Math.round(value)}
+      aria-label="Google account storage used"
+      className="h-2.5 w-full overflow-hidden rounded-full bg-neutral-100"
+    >
+      <div
+        className={`h-full rounded-full transition-[width] duration-700 ease-out ${tone.bar}`}
+        style={{ width: `${value === null || value === undefined ? 0 : value}%` }}
+      />
     </div>
+  );
+}
+
+/** Segmented meter for Card 2 — exact bytes, never a quota share. */
+function AppDataMeter({ totalBytes, backupBytes }) {
+  const total = Math.max(0, Number(totalBytes) || 0);
+  const backup = Math.min(total, Math.max(0, Number(backupBytes) || 0));
+  const backupPct = total > 0 ? (backup / total) * 100 : 0;
+  return (
+    <div
+      role="img"
+      aria-label={`CRM backup uses ${formatBytes(backup)} of ${formatBytes(total)} in the App Data Folder`}
+      className="flex h-2.5 w-full overflow-hidden rounded-full bg-neutral-100"
+    >
+      <div
+        className="h-full bg-neutral-900 transition-[width] duration-700 ease-out"
+        style={{ width: `${backupPct}%` }}
+      />
+      <div className="h-full flex-1 bg-neutral-300" />
+    </div>
+  );
+}
+
+function MeterRow({ label, value, title }) {
+  return (
+    <div className="min-w-0">
+      <dt className="text-[10px] font-semibold uppercase tracking-[0.14em] text-neutral-400">
+        {label}
+      </dt>
+      <dd className="mt-0.5 truncate text-sm font-medium text-ink" title={title || undefined}>
+        {value}
+      </dd>
+    </div>
+  );
+}
+
+function RefreshGlyph({ className = 'h-3.5 w-3.5' }) {
+  return (
+    <svg viewBox="0 0 20 20" fill="none" className={className} aria-hidden="true">
+      <path
+        d="M16.5 10a6.5 6.5 0 1 1-1.9-4.6M16.5 3.5v4h-4"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function FolderGlyph({ className = 'h-5 w-5' }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+      <path
+        d="M4 7.5A2.5 2.5 0 0 1 6.5 5h3L12 7.5h5.5A2.5 2.5 0 0 1 20 10v6.5a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 16.5v-9Z"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function Pill({ children }) {
+  return (
+    <span className="inline-flex items-center rounded-full border border-line bg-canvas px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.16em] text-ink-soft">
+      {children}
+    </span>
   );
 }
 
@@ -88,6 +174,7 @@ export default function GoogleDriveStorage() {
   const navigate = useNavigate();
 
   const [statusState, setStatusState] = useState({ phase: 'loading', data: null, error: null });
+  const [storageState, setStorageState] = useState({ phase: 'loading', data: null, error: null });
   const [filesState, setFilesState] = useState({ phase: 'idle', data: null, error: null });
   const [filesOpen, setFilesOpen] = useState(false);
   const [busyAction, setBusyAction] = useState(null); // 'check' | 'backup' | null
@@ -130,6 +217,27 @@ export default function GoogleDriveStorage() {
     }
   }, [handleAuthError]);
 
+  const loadStorage = useCallback(async () => {
+    setStorageState((current) => ({
+      phase: current.phase === 'ready' ? 'ready' : 'loading',
+      data: current.data,
+      error: null,
+    }));
+    try {
+      const data = await api('/api/backup/storage');
+      setStorageState({ phase: 'ready', data, error: null });
+      return data;
+    } catch (error) {
+      if (await handleAuthError(error)) return null;
+      setStorageState({
+        phase: 'error',
+        data: null,
+        error: error.message || 'Could not load storage information from Google Drive.',
+      });
+      return null;
+    }
+  }, [handleAuthError]);
+
   const loadFiles = useCallback(async () => {
     setFilesState((current) => ({
       phase: current.phase === 'ready' ? 'ready' : 'loading',
@@ -153,14 +261,25 @@ export default function GoogleDriveStorage() {
 
   useEffect(() => {
     loadStatus();
+    loadStorage();
     return () => window.clearTimeout(toastTimer.current);
-  }, [loadStatus]);
+  }, [loadStatus, loadStorage]);
 
   const refreshAll = useCallback(async () => {
-    const status = await loadStatus();
+    const [status] = await Promise.all([loadStatus(), loadStorage()]);
     if (filesOpen) await loadFiles();
     return status;
-  }, [loadStatus, loadFiles, filesOpen]);
+  }, [loadStatus, loadStorage, loadFiles, filesOpen]);
+
+  const refreshStorage = async () => {
+    if (busyAction) return;
+    setBusyAction('storage');
+    try {
+      await refreshAll();
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   const runAction = async (action) => {
     if (busyAction) return;
@@ -236,6 +355,11 @@ export default function GoogleDriveStorage() {
         : { label: 'Disconnected', dot: 'bg-amber-500' };
   const backupStatusMeta = BACKUP_STATUS_META[status?.backupStatus] || BACKUP_STATUS_META.not_configured;
   const files = filesState.data?.files || [];
+  const accountSection = storageState.data?.account || null;
+  const appDataSection = storageState.data?.appData || null;
+  const accountError = accountSection?.error || null;
+  const appDataError = appDataSection?.error || null;
+  const fetchedAt = storageState.data?.fetchedAt || null;
 
   return (
     <div className="min-h-screen bg-canvas">
@@ -402,29 +526,303 @@ export default function GoogleDriveStorage() {
               )}
             </section>
 
-            {/* Stats */}
-            <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
-              <StatTile
-                label="Stored files"
-                value={status.totalFiles ?? '—'}
-                hint="in App Data Folder"
-              />
-              <StatTile
-                label="Backups"
-                value={status.fileGroups?.backups ?? '—'}
-                hint="crm-backup.json"
-              />
-              <StatTile
-                label="Backup size"
-                value={formatBytes(status.backupFileBytes)}
-                hint="crm-backup.json on Drive"
-              />
-              <StatTile
-                label="Profile"
-                value={status.fileGroups?.profile ? 'Stored' : 'Not yet'}
-                hint="profile.json"
-              />
-            </div>
+            {/* Storage meters — account-wide quota (left) vs CRM App Data (right) */}
+            <section aria-labelledby="storage-meters" className="mt-5">
+              <div className="flex items-center justify-between gap-3 px-0.5">
+                <h2
+                  id="storage-meters"
+                  className="text-[11px] font-semibold uppercase tracking-[0.16em] text-neutral-400"
+                >
+                  Storage overview
+                </h2>
+                <button
+                  type="button"
+                  onClick={refreshStorage}
+                  disabled={Boolean(busyAction)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-white px-2.5 py-1.5 text-[11px] font-semibold text-ink transition hover:border-line-strong hover:bg-neutral-50 disabled:opacity-60"
+                >
+                  {busyAction === 'storage' ? (
+                    <Spinner className="h-3.5 w-3.5 text-ink" label="Refreshing" />
+                  ) : (
+                    <RefreshGlyph />
+                  )}
+                  Refresh Storage
+                </button>
+              </div>
+
+              <div className="mt-2 grid grid-cols-1 gap-4 lg:grid-cols-2">
+                {/* CARD 1 — Google Account Storage */}
+                <section
+                  aria-labelledby="account-storage-title"
+                  className="flex h-full flex-col rounded-2xl border border-line bg-white p-6 shadow-[0_1px_2px_rgba(16,24,40,0.05)]"
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <DriveMark className="h-5 w-5 shrink-0 text-ink" />
+                      <div>
+                        <h3 id="account-storage-title" className="text-sm font-semibold tracking-tight text-ink">
+                          Google Account Storage
+                        </h3>
+                        <p className="mt-0.5 max-w-55 text-[11px] leading-4 text-ink-soft">
+                          Your whole Google account — Drive, Gmail, Photos.
+                        </p>
+                      </div>
+                    </div>
+                    <Pill>Account-wide</Pill>
+                  </div>
+
+                  {storageState.phase === 'loading' && !accountSection && (
+                    <div className="mt-6 flex-1 space-y-3" aria-busy="true" aria-label="Loading account storage">
+                      <div className="h-8 w-40 animate-pulse rounded-lg bg-neutral-100" />
+                      <div className="h-2.5 w-full animate-pulse rounded-full bg-neutral-100" />
+                      <div className="h-3 w-52 animate-pulse rounded bg-neutral-100" />
+                    </div>
+                  )}
+
+                  {storageState.phase === 'error' && (
+                    <div className="mt-6 flex-1" role="alert">
+                      <p className="text-sm font-semibold text-red-800">Storage unavailable</p>
+                      <p className="mt-1 text-xs leading-5 text-red-700">{storageState.error}</p>
+                      <button
+                        type="button"
+                        onClick={refreshStorage}
+                        className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-line-strong bg-white px-3 py-2 text-xs font-semibold text-ink transition hover:bg-neutral-50"
+                      >
+                        <RefreshGlyph /> Retry
+                      </button>
+                    </div>
+                  )}
+
+                  {accountSection && accountError && (
+                    <div className="mt-6 flex-1" role="alert">
+                      <p className="text-sm font-semibold text-red-800">Quota could not be read</p>
+                      <p className="mt-1 text-xs leading-5 text-red-700">{accountError.message}</p>
+                      <p className="mt-2 text-[11px] leading-4 text-ink-soft">
+                        Your files and backups are unaffected — only the quota meter is unavailable.
+                      </p>
+                    </div>
+                  )}
+
+                  {accountSection && !accountError && (() => {
+                    const quotaKnown =
+                      accountSection.usageBytes !== null &&
+                      accountSection.limitBytes !== null &&
+                      accountSection.limitBytes > 0;
+                    const usageKnown = accountSection.usageBytes !== null;
+                    const unlimited = Boolean(accountSection.unlimited);
+                    const usagePercent = quotaKnown ? accountSection.usagePercent : null;
+                    const tone = toneClasses(usagePercent);
+                    const email = accountSection.emailAddress || user?.email || '';
+                    const percentLabel = !usageKnown
+                      ? '—'
+                      : unlimited
+                        ? '∞'
+                        : usagePercent !== null
+                          ? `${usagePercent < 10 ? usagePercent.toFixed(1) : Math.round(usagePercent)}%`
+                          : '—';
+                    const sizeTitle = !usageKnown
+                      ? 'Quota unavailable'
+                      : unlimited
+                        ? `${formatBytes(accountSection.usageBytes)} used of unlimited storage`
+                        : `${formatBytes(accountSection.usageBytes)} of ${formatBytes(accountSection.limitBytes)}`;
+                    return (
+                      <div className="mt-5 flex-1">
+                        <p className="truncate text-[11px] font-medium text-ink-soft" title={email}>
+                          {email}
+                        </p>
+                        <div className="mt-2 flex items-end justify-between gap-4">
+                          <div className="min-w-0">
+                            <p className="text-3xl font-semibold tracking-tight text-ink">
+                              {usageKnown ? formatBytes(accountSection.usageBytes) : '—'}
+                            </p>
+                            <p className="mt-1 text-[11px] text-ink-soft">{sizeTitle}</p>
+                          </div>
+                          <div className="shrink-0 text-right">
+                            <p className={`text-2xl font-semibold tracking-tight ${tone.text}`}>
+                              {percentLabel}
+                            </p>
+                            <p className="mt-1 text-[9px] font-semibold uppercase tracking-[0.16em] text-neutral-400">
+                              {unlimited ? 'Unlimited' : 'Of quota'}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="mt-4">
+                          <AccountUsageBar percent={usagePercent} unlimited={unlimited} />
+                          <div className="mt-2 flex items-center justify-between text-[10px] font-medium text-neutral-400">
+                            <span>0%</span>
+                            <span>75%</span>
+                            <span>90%</span>
+                            <span>100%</span>
+                          </div>
+                        </div>
+
+                        <dl className="mt-5 grid grid-cols-2 gap-3 border-t border-line pt-4">
+                          <MeterRow label="Used" value={usageKnown ? formatBytes(accountSection.usageBytes) : '—'} />
+                          <MeterRow
+                            label="Total quota"
+                            value={
+                              unlimited
+                                ? 'Unlimited'
+                                : accountSection.limitBytes !== null
+                                  ? formatBytes(accountSection.limitBytes)
+                                  : 'Quota unavailable'
+                            }
+                          />
+                          <MeterRow
+                            label="Remaining"
+                            value={
+                              unlimited
+                                ? 'Unlimited'
+                                : accountSection.remainingBytes !== null
+                                  ? formatBytes(accountSection.remainingBytes)
+                                  : '—'
+                            }
+                          />
+                          <MeterRow
+                            label="In Google Drive"
+                            value={
+                              accountSection.usageInDriveBytes !== null
+                                ? formatBytes(accountSection.usageInDriveBytes)
+                                : '—'
+                            }
+                          />
+                          <MeterRow
+                            label="In trash"
+                            value={
+                              accountSection.usageInDriveTrashBytes !== null
+                                ? formatBytes(accountSection.usageInDriveTrashBytes)
+                                : '—'
+                            }
+                          />
+                          <MeterRow
+                            label="Fetched"
+                            value={
+                              fetchedAt
+                                ? new Intl.DateTimeFormat('en', { timeStyle: 'short' }).format(new Date(fetchedAt))
+                                : '—'
+                            }
+                          />
+                        </dl>
+                      </div>
+                    );
+                  })()}
+                </section>
+
+                {/* CARD 2 — Wedding CRM App Data */}
+                <section
+                  aria-labelledby="appdata-storage-title"
+                  className="flex h-full flex-col rounded-2xl border border-line bg-white p-6 shadow-[0_1px_2px_rgba(16,24,40,0.05)]"
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <FolderGlyph className="h-5 w-5 shrink-0 text-ink" />
+                      <div>
+                        <h3 id="appdata-storage-title" className="text-sm font-semibold tracking-tight text-ink">
+                          Wedding CRM App Data
+                        </h3>
+                        <p className="mt-0.5 max-w-55 text-[11px] leading-4 text-ink-soft">
+                          Only the files MyCloud stores for you, nothing else.
+                        </p>
+                      </div>
+                    </div>
+                    <Pill>MyCloud only</Pill>
+                  </div>
+
+                  {storageState.phase === 'loading' && !appDataSection && (
+                    <div className="mt-6 flex-1 space-y-3" aria-busy="true" aria-label="Loading CRM storage">
+                      <div className="h-8 w-40 animate-pulse rounded-lg bg-neutral-100" />
+                      <div className="h-2.5 w-full animate-pulse rounded-full bg-neutral-100" />
+                      <div className="h-3 w-52 animate-pulse rounded bg-neutral-100" />
+                    </div>
+                  )}
+
+                  {storageState.phase === 'error' && (
+                    <div className="mt-6 flex-1" role="alert">
+                      <p className="text-sm font-semibold text-red-800">Storage unavailable</p>
+                      <p className="mt-1 text-xs leading-5 text-red-700">{storageState.error}</p>
+                    </div>
+                  )}
+
+                  {appDataSection && appDataError && (
+                    <div className="mt-6 flex-1" role="alert">
+                      <p className="text-sm font-semibold text-red-800">App data size could not be read</p>
+                      <p className="mt-1 text-xs leading-5 text-red-700">{appDataError.message}</p>
+                      <p className="mt-2 text-[11px] leading-4 text-ink-soft">
+                        Check the Drive scope under “Reconnect Google Account” above.
+                      </p>
+                    </div>
+                  )}
+
+                  {appDataSection && !appDataError && (() => {
+                    const totalBytes = Number(appDataSection.totalBytes) || 0;
+                    const backupBytes = Number(appDataSection.backupBytes) || 0;
+                    const otherBytes = Math.max(0, totalBytes - backupBytes);
+                    const backupPct = totalBytes > 0 ? (backupBytes / totalBytes) * 100 : 0;
+                    const empty = appDataSection.totalFiles === 0;
+                    return (
+                      <div className="mt-5 flex-1">
+                        <div className="flex items-end justify-between gap-4">
+                          <div className="min-w-0">
+                            <p className="text-3xl font-semibold tracking-tight text-ink">
+                              {formatBytes(totalBytes)}
+                            </p>
+                            <p className="mt-1 text-[11px] text-ink-soft">
+                              Total CRM backup storage
+                            </p>
+                          </div>
+                          <div className="shrink-0 text-right">
+                            <p className="text-2xl font-semibold tracking-tight text-ink">
+                              {appDataSection.totalFiles}
+                            </p>
+                            <p className="mt-1 text-[9px] font-semibold uppercase tracking-[0.16em] text-neutral-400">
+                              Stored files
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="mt-4">
+                          <AppDataMeter totalBytes={totalBytes} backupBytes={backupBytes} />
+                          <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] font-medium text-ink-soft">
+                            <span className="inline-flex items-center gap-1.5">
+                              <span className="h-2 w-2 rounded-sm bg-neutral-900" aria-hidden="true" />
+                              crm-backup.json · {formatBytes(backupBytes)}
+                            </span>
+                            <span className="inline-flex items-center gap-1.5">
+                              <span className="h-2 w-2 rounded-sm bg-neutral-300" aria-hidden="true" />
+                              Other MyCloud files · {formatBytes(otherBytes)}
+                            </span>
+                          </div>
+                          {empty && (
+                            <p className="mt-2 text-[11px] leading-4 text-ink-soft">
+                              Nothing stored yet — use Backup Now below to create your first backup.
+                            </p>
+                          )}
+                        </div>
+
+                        <dl className="mt-5 grid grid-cols-2 gap-3 border-t border-line pt-4">
+                          <MeterRow label="Backup size" value={formatBytes(backupBytes)} />
+                          <MeterRow label="Other CRM files" value={formatBytes(otherBytes)} />
+                          <MeterRow
+                            label="Backup share of CRM data"
+                            value={totalBytes > 0 ? `${backupPct < 10 ? backupPct.toFixed(1) : Math.round(backupPct)}%` : '—'}
+                          />
+                          <MeterRow
+                            label="Last successful backup"
+                            value={status?.lastBackupAt ? formatDate(status.lastBackupAt) : 'Never'}
+                            title={status?.lastBackupAt || undefined}
+                          />
+                        </dl>
+                        <p className="mt-3 text-[10px] leading-4 text-neutral-400">
+                          Exact measurements from your App Data Folder — deliberately not shown as a
+                          share of your account quota.
+                        </p>
+                      </div>
+                    );
+                  })()}
+                </section>
+              </div>
+            </section>
 
             {/* Actions */}
             <section
