@@ -33,17 +33,27 @@ function signIdToken(claims) {
   return `${header}.${payload}.${signature}`;
 }
 
-function fakeResponse(status, body) {
+function fakeResponse(status, body, headers = {}) {
+  const normalizedHeaders = Object.fromEntries(
+    Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]),
+  );
   return {
     ok: status >= 200 && status < 300,
     status,
     json: async () => body,
     text: async () => JSON.stringify(body),
+    headers: {
+      get(name) {
+        return normalizedHeaders[String(name).toLowerCase()] ?? null;
+      },
+    },
   };
 }
 
 // --- Mock Drive state (stands in for the user's App Data Folder) -----------
 let storedProfile = null;
+let storedRecords = null;
+let recordsEtag = 1;
 
 const IDENTITY = {
   sub: 'google-sub-123',
@@ -108,27 +118,52 @@ const mockRequest = async (url, options = {}) => {
     return fakeResponse(200, {});
   }
 
+  const fileMetadata = (name, data, id) => ({
+    id,
+    name,
+    mimeType: 'application/json',
+    size: String(Buffer.byteLength(JSON.stringify(data))),
+    createdTime: data.createdAt,
+    modifiedTime: data.updatedAt,
+    headRevisionId: `revision-${id}`,
+    version: '1',
+    appProperties: { mycloudApp: 'mycloud', mycloudGoogleSub: IDENTITY.sub },
+  });
+
   // Drive: list files in appDataFolder
   if (url.startsWith('https://www.googleapis.com/drive/v3/files?') && method === 'GET' && !url.includes('alt=media')) {
-    const files = storedProfile
-      ? [
-          {
-            id: 'drive-file-1',
-            name: 'profile.json',
-            mimeType: 'application/json',
-            size: String(Buffer.byteLength(JSON.stringify(storedProfile))),
-            createdTime: storedProfile.createdAt,
-            modifiedTime: storedProfile.updatedAt,
-            appProperties: { mycloudApp: 'mycloud', mycloudGoogleSub: IDENTITY.sub },
-          },
-        ]
-      : [];
+    const parsed = new URL(url);
+    const query = parsed.searchParams.get('q') || '';
+    const wantsProfile = !query || query.includes("'profile.json'");
+    const wantsRecords = !query || query.includes("'records.json'");
+    const files = [];
+    if (storedProfile && wantsProfile) {
+      files.push(fileMetadata('profile.json', storedProfile, 'drive-file-1'));
+    }
+    if (storedRecords && wantsRecords) {
+      files.push(fileMetadata('records.json', storedRecords, 'records-file-1'));
+    }
     return fakeResponse(200, { files });
+  }
+
+  // Drive: file metadata
+  if (url.includes('/drive/v3/files/records-file-1?') && !url.includes('alt=media') && method === 'GET') {
+    return fakeResponse(200, fileMetadata('records.json', storedRecords, 'records-file-1'), {
+      ETag: `"records-etag-${recordsEtag}"`,
+    });
+  }
+  if (url.includes('/drive/v3/files/drive-file-1?') && !url.includes('alt=media') && method === 'GET') {
+    return fakeResponse(200, fileMetadata('profile.json', storedProfile, 'drive-file-1'), {
+      ETag: '"profile-etag-1"',
+    });
   }
 
   // Drive: download media
   if (url.includes('/drive/v3/files/drive-file-1') && url.includes('alt=media') && method === 'GET') {
     return fakeResponse(200, storedProfile);
+  }
+  if (url.includes('/drive/v3/files/records-file-1') && url.includes('alt=media') && method === 'GET') {
+    return fakeResponse(200, storedRecords);
   }
 
   // Drive: create via multipart upload — persist exactly what was uploaded.
@@ -136,15 +171,34 @@ const mockRequest = async (url, options = {}) => {
     const blocks = [...String(options.body).matchAll(/\r\n\r\n(\{[\s\S]*?\})\r\n--/g)].map((m) =>
       JSON.parse(m[1]),
     );
-    storedProfile = blocks.find((block) => block.app === 'mycloud') || {};
+    const metadata = blocks[0];
+    const content = blocks[1];
+    if (metadata?.name === 'records.json') {
+      storedRecords = content;
+      recordsEtag = 1;
+      return fakeResponse(200, { id: 'records-file-1', name: 'records.json' });
+    }
+    storedProfile = content;
     return fakeResponse(200, { id: 'drive-file-1', name: 'profile.json' });
   }
 
   // Drive: update media content
   if (url.includes('/upload/drive/v3/files/drive-file-1') && method === 'PATCH') {
     const body = JSON.parse(options.body);
+    if (options.headers?.['If-Match'] && options.headers['If-Match'] !== '"profile-etag-1"') {
+      return fakeResponse(412, { error: { errors: [{ reason: 'conditionNotMet' }] } });
+    }
     storedProfile = { ...storedProfile, ...body, updatedAt: new Date().toISOString() };
     return fakeResponse(200, { id: 'drive-file-1', name: 'profile.json' });
+  }
+  if (url.includes('/upload/drive/v3/files/records-file-1') && method === 'PATCH') {
+    const expectedEtag = `"records-etag-${recordsEtag}"`;
+    if (options.headers?.['If-Match'] && options.headers['If-Match'] !== expectedEtag) {
+      return fakeResponse(412, { error: { errors: [{ reason: 'conditionNotMet' }] } });
+    }
+    storedRecords = JSON.parse(options.body);
+    recordsEtag += 1;
+    return fakeResponse(200, { id: 'records-file-1', name: 'records.json' });
   }
 
   throw new Error(`Unexpected outbound request in test mock: ${method} ${url}`);
@@ -282,6 +336,91 @@ test('profile update rejects invalid payloads', async () => {
     .send({ notes: 42 });
   assert.equal(res.status, 400);
   assert.equal(res.body.error.code, 'PROFILE_VALIDATION');
+});
+
+test('records CRUD flow persists in records.json', async () => {
+  storedRecords = null;
+  const { cookie, csrfToken } = await signIn();
+
+  const empty = await supertest(app).get('/api/records').set('Cookie', cookie);
+  assert.equal(empty.status, 200);
+  assert.deepEqual(empty.body.records, []);
+
+  const invalid = await supertest(app)
+    .post('/api/records')
+    .set('Cookie', cookie)
+    .set('X-CSRF-Token', decodeURIComponent(csrfToken))
+    .send({ fullName: 'Ada Lovelace', email: 'not-an-email', mobile: '9876543210' });
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.body.error.code, 'RECORD_VALIDATION');
+
+  const created = await supertest(app)
+    .post('/api/records')
+    .set('Cookie', cookie)
+    .set('X-CSRF-Token', decodeURIComponent(csrfToken))
+    .send({
+      fullName: 'Ada Lovelace',
+      email: 'Ada@Example.com',
+      mobile: '+91 9876543210',
+      company: 'PrimeCodeStudio',
+      notes: 'Testing Google Drive storage',
+    });
+  assert.equal(created.status, 201);
+  assert.equal(created.body.record.email, 'ada@example.com');
+  assert.ok(created.body.record.id);
+  assert.ok(created.body.record.createdAt);
+
+  const listed = await supertest(app).get('/api/records').set('Cookie', cookie);
+  assert.equal(listed.status, 200);
+  assert.equal(listed.body.records.length, 1);
+  assert.equal(listed.body.records[0].company, 'PrimeCodeStudio');
+
+  const updated = await supertest(app)
+    .put(`/api/records/${created.body.record.id}`)
+    .set('Cookie', cookie)
+    .set('X-CSRF-Token', decodeURIComponent(csrfToken))
+    .send({ notes: 'Updated from the test suite', company: 'Updated Co' });
+  assert.equal(updated.status, 200);
+  assert.equal(updated.body.record.notes, 'Updated from the test suite');
+  assert.equal(updated.body.record.createdAt, created.body.record.createdAt);
+
+  const removed = await supertest(app)
+    .delete(`/api/records/${created.body.record.id}`)
+    .set('Cookie', cookie)
+    .set('X-CSRF-Token', decodeURIComponent(csrfToken));
+  assert.equal(removed.status, 200);
+
+  const afterDelete = await supertest(app).get('/api/records').set('Cookie', cookie);
+  assert.equal(afterDelete.body.records.length, 0);
+});
+
+test('records routes require authentication', async () => {
+  const res = await supertest(app).get('/api/records');
+  assert.equal(res.status, 401);
+  assert.equal(res.body.error.code, 'SESSION_EXPIRED');
+});
+
+test('record mutations reject missing CSRF tokens', async () => {
+  storedRecords = null;
+  const { cookie } = await signIn();
+  const res = await supertest(app)
+    .post('/api/records')
+    .set('Cookie', cookie)
+    .send({ fullName: 'Ada', email: 'ada@example.com', mobile: '9876543210' });
+  assert.equal(res.status, 403);
+  assert.equal(res.body.error.code, 'CSRF_INVALID');
+});
+
+test('record updates return 404 for unknown IDs', async () => {
+  storedRecords = null;
+  const { cookie, csrfToken } = await signIn();
+  const res = await supertest(app)
+    .put('/api/records/deadbeef-dead-beef-dead-beefdeadbeef')
+    .set('Cookie', cookie)
+    .set('X-CSRF-Token', decodeURIComponent(csrfToken))
+    .send({ notes: 'nope' });
+  assert.equal(res.status, 404);
+  assert.equal(res.body.error.code, 'RECORD_NOT_FOUND');
 });
 
 test('state-changing routes without a CSRF token are rejected', async () => {

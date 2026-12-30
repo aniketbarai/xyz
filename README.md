@@ -237,6 +237,28 @@ A typical Render Web Service configuration is:
 - `POST /api/storage/profile` merges a strict allow-list (`name`, `givenName`, `familyName`, `picture`, `notes`) with length/format validation and persists via a media-upload `PATCH`. Identity fields (`googleSub`, `email`) always come from the session, never the file.
 - A unique `googleSub` is stored in every profile; a mismatch is treated as an error, never as the other user's data. Since `appDataFolder` is per-account by Google's design, cross-account access is impossible without the correct account's consent.
 
+## How records storage works (`records.json`)
+
+- The dashboard includes a **My Saved Records** testing module backed by `GET/POST/PUT/DELETE /api/records`.
+- Records are stored in `records.json` in the authenticated user's Drive **App Data Folder**—the same hidden Drive area used for `profile.json`. No application database is involved.
+- On first **Save Record**, the backend creates `records.json` with:
+
+  ```json
+  {
+    "app": "mycloud",
+    "version": 1,
+    "googleSub": "<Google account subject>",
+    "records": [],
+    "createdAt": "<ISO timestamp>",
+    "updatedAt": "<ISO timestamp>"
+  }
+  ```
+
+- Later saves read the current file, append the new record, and update the existing Drive file. No duplicate `records.json` files are created.
+- Every record gets a server-generated `id` and ISO timestamps; IDs are never derived from frontend-supplied file IDs. The frontend cannot request another user's Drive file because the backend only resolves `records.json` inside `spaces=appDataFolder` for the session's access token.
+- Writes are serialized per account inside the Node process and use Google Drive **ETag `If-Match` checks** when Google provides an ETag. If the file changed concurrently, the server returns `409`/`RECORDS_CONFLICT` instead of silently overwriting another update.
+- Required fields: `fullName`, `email`, `mobile`. Optional fields: `company`, `notes`. All are length-limited; email and mobile formats are validated on both client and server.
+
 ---
 
 ## API reference
@@ -252,10 +274,26 @@ A typical Render Web Service configuration is:
 | GET    | `/api/storage/profile`    | required    | Read `profile.json`; creates it on first use  |
 | POST   | `/api/storage/profile`    | required    | Merge & persist profile fields                |
 | GET    | `/api/storage/files`      | required    | List files in your App Data Folder            |
+| GET    | `/api/records`            | required    | List records from `records.json`              |
+| POST   | `/api/records`            | required    | Create a record; returns `201` on Drive save  |
+| PUT    | `/api/records/:id`        | required    | Update a record by server ID                  |
+| DELETE | `/api/records/:id`        | required    | Delete a record by server ID                  |
 
-All storage routes return JSON errors as `{ "error": { "code", "message" } }` and never leak tokens or internals.
+Record mutations require an `X-CSRF-Token` header, like all other state-changing routes. Errors return `{ "error": { "code", "message" } }` and never leak tokens or internals.
 
 ---
+
+## Manual end-to-end test with two Google accounts
+
+1. Sign in with **Account A**; click **Continue with Google**.
+2. In **My Saved Records**, click **Add New Record** and create 2–3 records.
+3. Refresh the page; all records must still be listed (they come from Account A’s `records.json`).
+4. Edit one record; confirm the update appears and `updatedAt` changes.
+5. Delete one record; confirm it disappears.
+6. Click **Logout**.
+7. Sign in with **Account B**; its **My Saved Records** list must be empty (or contain only Account B’s records).
+8. Create records in **Account B**; sign out and sign back in as **Account A**; Account A’s records must still be intact.
+9. To prove the files are per-account, inspect the App Data Folder via the Google Drive API with `spaces=appDataFolder`; each account sees only its own `profile.json` and `records.json`.
 
 ## Error handling
 

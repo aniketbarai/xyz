@@ -12,6 +12,7 @@ import { sessionMiddleware } from './middleware/session.js';
 import { csrfProtection } from './middleware/csrf.js';
 import authRoutes from './routes/auth.routes.js';
 import storageRoutes from './routes/storage.routes.js';
+import recordsRoutes from './routes/records.routes.js';
 import { AppError } from './utils/errors.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -53,7 +54,7 @@ export function createApp() {
         return callback(null, false);
       },
       credentials: true,
-      methods: ['GET', 'POST'],
+      methods: ['GET', 'POST', 'PUT', 'DELETE'],
       allowedHeaders: ['Content-Type', 'X-CSRF-Token'],
       maxAge: 600,
     }),
@@ -76,6 +77,7 @@ export function createApp() {
 
   app.use('/api/auth', authRoutes);
   app.use('/api/storage', storageRoutes);
+  app.use('/api/records', recordsRoutes);
 
   app.use('/api', (req, res) => {
     res.status(404).json({

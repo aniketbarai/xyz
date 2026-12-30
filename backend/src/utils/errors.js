@@ -47,6 +47,13 @@ export function classifyGoogleApiError(status, body = {}) {
       'The requested storage file was not found in your Google Drive App Data Folder.',
     );
   }
+  if (status === 409 || status === 412) {
+    return new AppError(
+      409,
+      'RECORDS_CONFLICT',
+      'Your Google Drive file changed while this request was in progress. Please refresh and try again.',
+    );
+  }
   if (status === 429 || status >= 500) {
     return new AppError(
       502,
