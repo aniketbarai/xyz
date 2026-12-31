@@ -25,6 +25,16 @@ Use Node 20–22. Run `cp .env.example .env`, set `GOOGLE_CLIENT_ID`, `GOOGLE_CL
 
 Prefer a single HTTPS origin: build via `npm --prefix frontend run build` and run `NODE_ENV=production npm --prefix backend start`, with Express serving `frontend/dist`. With separate hosting, reverse-proxy same-origin `/api` to Express, set `FRONTEND_URL` to the frontend HTTPS origin and `GOOGLE_REDIRECT_URI` to the public HTTPS callback. Set `SESSION_SECRET` persistently; configure required `TOKEN_STORE_DIR` on an **encrypted persistent mounted volume**, never an ephemeral deployment filesystem. The directory must be mode 0700 and owned by the app; encrypted files are atomically written mode 0600. Do not use serverless hosting without a durable private volume. Multi-instance deployments must mount the same vault/secret; the in-process per-account lock coordinates only one process and ETags protect Drive updates across processes.
 
+### Render deployment: startup error `TOKEN_STORE_DIR`
+
+If the build succeeds but startup crashes with `TOKEN_STORE_DIR must point to a persistent private volume in production`, the service is missing its **required credential disk configuration**. This is not a build error. In the Render dashboard for the **backend Web Service**:
+
+1. Attach a **persistent disk** under **Disks**, with mount path `/var/data` (choose enough capacity for small encrypted credential files; Render disks may require a paid instance). Do not mount it inside the Git checkout. If your plan does not support persistent disks, move the backend to a host with a persistent private volume; do not point the vault at `/tmp` or the ephemeral build directory.
+2. Under **Environment**, add `TOKEN_STORE_DIR=/var/data/token-vault` (a subdirectory of the mounted disk). The app creates this directory with mode 0700 on first successful Google sign-in and writes encrypted files with mode 0600. Ensure the service user can write to the mount. Also set a long, stable `SESSION_SECRET` and the Google OAuth variables listed above; `GOOGLE_REDIRECT_URI` must match the exact public callback registered in Google Cloud.
+3. Save and redeploy. Check `/api/health`, then sign in with a test Google account and verify the Your Data page. Restore an existing encrypted vault + its matching `SESSION_SECRET` before redeploying if users previously authenticated on another instance.
+
+**Important:** Setting only `TOKEN_STORE_DIR` without attaching a persistent disk can make startup succeed but **does not** provide durable credential storage. The backend cannot identify Render's disk type just from a path. Never solve this by removing the production check or placing refresh tokens in Git, localStorage, or Google Drive.
+
 **Credential backup/recovery:** Back up the encrypted vault and `SESSION_SECRET` through separate restricted channels; regularly test restoration. Losing either requires reauthorization. Compromise of both requires revoking Google grants. Rotate keys only with a migration plan. Logout ends the session but preserves the encrypted credential for later sign-in; Disconnect revokes the grant and deletes it. Business records are *never* stored in the vault: Google Drive is the sole persistent business record store.
 
 ## Drive data layout
