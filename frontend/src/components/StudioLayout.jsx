@@ -7,7 +7,7 @@ const links = [
   { to: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { to: '/clients', label: 'Clients', icon: Users },
   { to: '/leads', label: 'Leads', icon: ContactRound },
-  { to: '/settings/google-drive', label: 'Google Drive Settings', icon: HardDrive },
+  { to: '/your-data', label: 'Your Data', icon: HardDrive },
 ];
 
 export default function StudioLayout({ title, subtitle, action, children }) {

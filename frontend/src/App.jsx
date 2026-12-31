@@ -14,6 +14,7 @@ export default function App() { return <Routes>
   <Route path="/dashboard" element={<Protected><StudioDashboard/></Protected>}/>
   <Route path="/clients" element={<Protected><CollectionPage type="clients"/></Protected>}/>
   <Route path="/leads" element={<Protected><CollectionPage type="leads"/></Protected>}/>
-  <Route path="/settings/google-drive" element={<Protected><StudioDriveSettings/></Protected>}/>
+  <Route path="/your-data" element={<Protected><StudioDriveSettings/></Protected>}/>
+  <Route path="/settings/google-drive" element={<Navigate to="/your-data" replace/>}/>
   <Route path="*" element={<NotFound/>}/>
 </Routes>; }

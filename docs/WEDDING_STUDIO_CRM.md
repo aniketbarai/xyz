@@ -2,7 +2,7 @@
 
 ## Project structure
 
-- `frontend/src/pages/StudioLogin.jsx`, `StudioDashboard.jsx`, `CollectionPage.jsx`, `StudioDriveSettings.jsx`: login, dashboard, clients/leads CRUD and Drive settings.
+- `frontend/src/pages/StudioLogin.jsx`, `StudioDashboard.jsx`, `CollectionPage.jsx`, `StudioDriveSettings.jsx`: login, dashboard, clients/leads CRUD and Your Data storage view.
 - `frontend/src/components/StudioLayout.jsx`: responsive sidebar.
 - `backend/src/controllers/{auth,clients,leads,storage}.controller.js`: HTTP handlers.
 - `backend/src/services/driveStorage.service.js`: CRM file initialization, verification and CRUD on the existing Drive API primitives.
@@ -59,7 +59,7 @@ No client-supplied account ID or Drive file ID determines storage ownership. Err
 
 Run `npm --prefix backend test` and `npm --prefix frontend run build`. Automated tests mock the Google OAuth and Drive API (they do **not** test a live Google account). To test actual Google Drive integration, configure two consenting accounts and:
 
-1. Log in as Account A, click Settings → Verify storage; all four files must pass.
+1. Log in as Account A, click Your Data → Check storage; all four files must pass.
 2. Add three clients and two leads. Refresh; confirm counts and records persist.
 3. Edit a client and delete a lead. Refresh; confirm updates.
 4. Log out; sign in as Account B. Confirm no A records appear. Add different B records.
