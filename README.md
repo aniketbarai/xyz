@@ -223,7 +223,7 @@ A typical Render Web Service configuration is:
 - Start command: `NODE_ENV=production npm start`
 - Health check path: `/api/health`
 - Environment variable `NODE_VERSION=22` (recommended; Node 26 is not a supported target for this app)
-- **Required after the Wedding Studio CRM update:** attach a persistent disk mounted at `/var/data`, set `TOKEN_STORE_DIR=/var/data/token-vault`, and keep `SESSION_SECRET` stable. Without `TOKEN_STORE_DIR` the production server intentionally refuses to start. See [Render deployment steps](docs/WEDDING_STUDIO_CRM.md#render-deployment-startup-error-token_store_dir).
+- On Render free, leave `TOKEN_STORE_DIR` **unset**; keep `SESSION_SECRET` stable. Refresh tokens reside in the existing encrypted Secure HttpOnly session cookie (not in a server-side token file). For the trade-off and optional paid persistent vault, see [deployment steps](docs/WEDDING_STUDIO_CRM.md#production-deployment).
 
 ---
 

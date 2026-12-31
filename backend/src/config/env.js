@@ -12,9 +12,10 @@ dotenv.config({ path: path.join(backendRoot, '.env') });
 dotenv.config({ path: path.join(repoRoot, '.env') });
 
 const NODE_ENV = process.env.NODE_ENV || 'development';
-if (NODE_ENV === 'production' && !process.env.TOKEN_STORE_DIR?.trim()) {
-  throw new Error('TOKEN_STORE_DIR is required in production. Mount a persistent disk (e.g. Render disk at /var/data), then set TOKEN_STORE_DIR=/var/data/token-vault. Do not use an ephemeral path; see docs/WEDDING_STUDIO_CRM.md.');
-}
+// A persistent token vault is optional. On diskless hosts, refresh tokens
+// remain only inside the existing AES-256-GCM encrypted HttpOnly session cookie.
+// Production still requires a stable SESSION_SECRET to decrypt that cookie
+// across redeploys; no plaintext credential is written to the host filesystem.
 
 // A session secret is required. In development we generate an ephemeral one so the
 // UI can boot before configuration; in production missing configuration fails fast.
