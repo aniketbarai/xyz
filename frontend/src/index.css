@@ -39,3 +39,14 @@ body {
 button:disabled {
   cursor: not-allowed;
 }
+
+/* Wedding Studio palette: warm white, near-black and restrained antique gold. */
+:root {
+  --studio-gold: #9a7234;
+  --studio-gold-light: #b99252;
+  --studio-black: #171614;
+  --studio-paper: #f8f7f4;
+}
+
+::selection { background: #b99252; color: #171614; }
+:focus-visible { outline: 2px solid #9a7234; outline-offset: 2px; }

@@ -174,6 +174,28 @@ export async function createJsonFile(accessToken, { name, data, appProperties = 
 }
 
 /**
+ * Permanently deletes a file from the App Data Folder.
+ * Only ever called with a file ID the backend resolved from the authenticated
+ * user's own App Data Folder — never with a client-supplied ID.
+ */
+export async function deleteAppDataFile(accessToken, fileId) {
+  let response;
+  try {
+    response = await httpClient.request(
+      `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${accessToken}` },
+      },
+    );
+  } catch {
+    throw new AppError(502, 'DRIVE_UNREACHABLE', 'Could not reach Google Drive. Check your network.');
+  }
+  await assertGoogleOk(response);
+  return { deleted: true, fileId };
+}
+
+/**
  * Replaces a file's JSON content. When an ETag is supplied, the update is
  * conditional: Google returns 412 if the file changed since it was read.
  */

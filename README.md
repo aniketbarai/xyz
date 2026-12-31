@@ -500,3 +500,7 @@ To take MyCloud from “runs locally, shows a friendly ‘not configured’ scre
 5. **Authorized redirect URI** `http://localhost:5000/api/auth/google/callback` (dev) or your production callback URL, registered on the same OAuth client.
 
 Nothing else is required. No database to provision, no API keys beyond Google's, no storage accounts.
+
+## Wedding Studio CRM MVP
+
+The Wedding Studio CRM frontend adds Login, Dashboard, Clients, Leads, and Google Drive Settings. All CRM business records are saved exclusively in the authenticated Google account's hidden App Data Folder. For the project structure, Google Cloud setup, local/production deployment, encrypted credential vault, CRM API reference, and two-account testing instructions, see **[Wedding Studio CRM documentation](docs/WEDDING_STUDIO_CRM.md)**.

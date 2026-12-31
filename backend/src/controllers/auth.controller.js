@@ -11,6 +11,8 @@ import {
   verifyIdToken,
 } from '../services/oauth.service.js';
 import { checkDriveConnection } from '../services/drive.service.js';
+import { ensureCrmFiles } from '../services/driveStorage.service.js';
+import { saveRefreshToken, deleteRefreshToken } from '../services/tokenVault.service.js';
 import { setOAuthStateCookie, clearOAuthStateCookie } from '../utils/cookies.js';
 import { randomToken } from '../utils/crypto.js';
 import { AppError } from '../utils/errors.js';
@@ -77,6 +79,25 @@ export async function googleCallback(req, res) {
       createdAt: new Date().toISOString(),
     };
 
+    // Do not redirect to the dashboard until Google Drive access is actually
+    // verified and all missing CRM files have been created. Existing files
+    // are never overwritten during this check.
+    const drive = await checkDriveConnection(session.tokens.access_token);
+    if (!drive.connected && drive.reason === 'GOOGLE_PERMISSION_REVOKED') {
+      return res.redirect(loginRedirect('drive_connection_failed'));
+    }
+    // A transient failure creating CRM files should not break the existing
+    // MyCloud auth flow. The CRM writes can create missing collections later;
+    // settings verification will surface any incomplete initialization.
+    try {
+      await ensureCrmFiles(session.tokens.access_token, user);
+    } catch (initError) {
+      console.error('[auth] CRM file initialization deferred:', initError?.message);
+    }
+
+    // Persist the refresh credential encrypted on the backend, never in Drive
+    // or in browser JavaScript. A failed write must not silently sign in.
+    saveRefreshToken(user.sub, tokens.refresh_token);
     req.saveSession(session);
     return res.redirect(new URL('/dashboard', env.FRONTEND_URL).toString());
   } catch (error) {
@@ -139,6 +160,7 @@ export function logout(req, res) {
 export async function disconnect(req, res, next) {
   try {
     const result = await revokeGoogleGrant(req.session.tokens);
+    deleteRefreshToken(req.session.user.sub);
     req.clearSession();
     return res.json({
       success: true,

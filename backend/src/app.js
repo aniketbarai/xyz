@@ -13,6 +13,8 @@ import { csrfProtection } from './middleware/csrf.js';
 import authRoutes from './routes/auth.routes.js';
 import storageRoutes from './routes/storage.routes.js';
 import recordsRoutes from './routes/records.routes.js';
+import clientsRoutes from './routes/clients.routes.js';
+import leadsRoutes from './routes/leads.routes.js';
 import backupRoutes from './routes/backup.routes.js';
 import { AppError } from './utils/errors.js';
 
@@ -79,6 +81,8 @@ export function createApp() {
   app.use('/api/auth', authRoutes);
   app.use('/api/storage', storageRoutes);
   app.use('/api/records', recordsRoutes);
+  app.use('/api/clients', clientsRoutes);
+  app.use('/api/leads', leadsRoutes);
   app.use('/api/backup', backupRoutes);
 
   app.use('/api', (req, res) => {

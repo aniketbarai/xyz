@@ -3,6 +3,10 @@ import {
   getStorageFiles,
   updateUserProfile,
 } from '../services/drive.service.js';
+import {
+  getStorageStatus,
+  verifyStorage,
+} from '../services/driveStorage.service.js';
 
 function sessionIdentity(req) {
   return req.session.user;
@@ -49,6 +53,32 @@ export async function getFiles(req, res, next) {
     const { access_token } = req.session.tokens;
     const files = await getStorageFiles(access_token);
     return res.json({ files });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/**
+ * GET /api/storage/status — truthful CRM storage snapshot for the settings
+ * page. Never reports success unless Drive actually answered.
+ */
+export async function getStorageStatusHandler(req, res, next) {
+  try {
+    const result = await getStorageStatus(req.session.tokens.access_token, sessionIdentity(req));
+    return res.json(result);
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/**
+ * POST /api/storage/verify — actively checks Google Drive access by listing
+ * the App Data Folder and downloading + parsing every CRM file.
+ */
+export async function verifyStorageHandler(req, res, next) {
+  try {
+    const result = await verifyStorage(req.session.tokens.access_token, sessionIdentity(req));
+    return res.json(result);
   } catch (error) {
     return next(error);
   }
