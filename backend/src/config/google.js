@@ -25,3 +25,18 @@ export const CRM_BACKUP_FILE_NAME = 'crm-backup.json';
 export const BACKUP_STATUS_FILE_NAME = 'backup-status.json';
 export const PROFILE_APP_PROPERTY_KEY = 'mycloudGoogleSub';
 export const RECORDS_APP_PROPERTY_KEY = 'mycloudGoogleSub';
+
+// Wedding Studio CRM files (created on first login, never overwritten).
+export const STUDIO_PROFILE_FILE_NAME = 'studio-profile.json';
+export const CLIENTS_FILE_NAME = 'clients.json';
+export const LEADS_FILE_NAME = 'leads.json';
+export const SETTINGS_FILE_NAME = 'settings.json';
+export const CRM_APP_PROPERTY_KEY = 'mycloudGoogleSub';
+
+/** The CRM data files every account must have in its App Data Folder. */
+export const CRM_FILE_NAMES = [
+  STUDIO_PROFILE_FILE_NAME,
+  CLIENTS_FILE_NAME,
+  LEADS_FILE_NAME,
+  SETTINGS_FILE_NAME,
+];

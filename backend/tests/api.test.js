@@ -54,6 +54,9 @@ function fakeResponse(status, body, headers = {}) {
 let storedProfile = null;
 let storedRecords = null;
 let recordsEtag = 1;
+// CRM files (studio-profile.json, clients.json, leads.json, settings.json).
+// Keyed by file name so the mock can stand in for a real App Data Folder.
+const storedCrmFiles = new Map();
 
 const IDENTITY = {
   sub: 'google-sub-123',
@@ -143,6 +146,11 @@ const mockRequest = async (url, options = {}) => {
     if (storedRecords && wantsRecords) {
       files.push(fileMetadata('records.json', storedRecords, 'records-file-1'));
     }
+    for (const [name, entry] of storedCrmFiles) {
+      if (!query || query.includes(`'${name}'`)) {
+        files.push(fileMetadata(name, entry.data, entry.id));
+      }
+    }
     return fakeResponse(200, { files });
   }
 
@@ -157,6 +165,16 @@ const mockRequest = async (url, options = {}) => {
       ETag: '"profile-etag-1"',
     });
   }
+  // CRM file metadata (etag per file so conditional writes can be checked).
+  const crmMeta = [...storedCrmFiles.entries()].find(([, entry]) =>
+    url.includes(`/drive/v3/files/${entry.id}?`),
+  );
+  if (crmMeta && !url.includes('alt=media') && method === 'GET') {
+    const [name, entry] = crmMeta;
+    return fakeResponse(200, fileMetadata(name, entry.data, entry.id), {
+      ETag: `"${entry.id}-etag-${entry.etag}"`,
+    });
+  }
 
   // Drive: download media
   if (url.includes('/drive/v3/files/drive-file-1') && url.includes('alt=media') && method === 'GET') {
@@ -165,21 +183,47 @@ const mockRequest = async (url, options = {}) => {
   if (url.includes('/drive/v3/files/records-file-1') && url.includes('alt=media') && method === 'GET') {
     return fakeResponse(200, storedRecords);
   }
+  const crmDownload = [...storedCrmFiles.entries()].find(([, entry]) =>
+    url.includes(`/drive/v3/files/${entry.id}`),
+  );
+  if (crmDownload && url.includes('alt=media') && method === 'GET') {
+    return fakeResponse(200, crmDownload[1].data);
+  }
 
   // Drive: create via multipart upload — persist exactly what was uploaded.
   if (url.startsWith('https://www.googleapis.com/upload/drive/v3/files?') && method === 'POST') {
-    const blocks = [...String(options.body).matchAll(/\r\n\r\n(\{[\s\S]*?\})\r\n--/g)].map((m) =>
-      JSON.parse(m[1]),
-    );
-    const metadata = blocks[0];
-    const content = blocks[1];
+    const raw = String(options.body);
+    const boundary = options.headers['Content-Type'].split('boundary=')[1];
+    const parts = raw.split(`--${boundary}`).filter((part) => part.includes('\r\n\r\n'));
+    const metadata = JSON.parse(parts[0].split('\r\n\r\n')[1].trim());
+    const content = JSON.parse(parts[1].split('\r\n\r\n')[1].trim());
     if (metadata?.name === 'records.json') {
       storedRecords = content;
       recordsEtag = 1;
       return fakeResponse(200, { id: 'records-file-1', name: 'records.json' });
     }
-    storedProfile = content;
-    return fakeResponse(200, { id: 'drive-file-1', name: 'profile.json' });
+    if (metadata?.name === 'profile.json') {
+      storedProfile = content;
+      return fakeResponse(200, { id: 'drive-file-1', name: 'profile.json' });
+    }
+    const id = `crm-file-${metadata.name}`;
+    storedCrmFiles.set(metadata.name, { data: content, id, etag: 1 });
+    return fakeResponse(200, { id, name: metadata.name });
+  }
+
+  const crmUpdate = [...storedCrmFiles.entries()].find(([, entry]) =>
+    url.includes(`/upload/drive/v3/files/${entry.id}`),
+  );
+  if (crmUpdate && method === 'PATCH') {
+    const [name, entry] = crmUpdate;
+    const expected = `"${entry.id}-etag-${entry.etag}"`;
+    if (options.headers?.['If-Match'] && options.headers['If-Match'] !== expected) {
+      return fakeResponse(412, { error: { errors: [{ reason: 'conditionNotMet' }] } });
+    }
+    entry.data = JSON.parse(options.body);
+    entry.etag += 1;
+    storedCrmFiles.set(name, entry);
+    return fakeResponse(200, { id: entry.id, name });
   }
 
   // Drive: update media content
@@ -470,4 +514,57 @@ test('no outbound call ever used a full-drive scope', async () => {
   // The app must never request or use anything beyond drive.appdata.
   const all = calls.join('\n');
   assert.ok(!/auth\/drive(?!\.appdata)/.test(all), 'no full Drive scope requested');
+});
+
+test('CRM files initialize once and preserve client/lead records across sign-ins', async () => {
+  storedCrmFiles.clear();
+  const { cookie, csrfToken } = await signIn();
+  for (const name of ['studio-profile.json', 'clients.json', 'leads.json', 'settings.json']) {
+    assert.ok(storedCrmFiles.has(name), `${name} initialized`);
+  }
+  const csrf = decodeURIComponent(csrfToken);
+  const c = await supertest(app).post('/api/clients').set('Cookie', cookie)
+    .set('X-CSRF-Token', csrf).send({ fullName: 'Priya Shah', mobile: '+91 9876543210', weddingDate: '2027-02-15', city: 'Mumbai' });
+  assert.equal(c.status, 201, JSON.stringify(c.body));
+  assert.equal(c.body.client.fullName, 'Priya Shah');
+  assert.ok(c.body.client.createdAt);
+  const l = await supertest(app).post('/api/leads').set('Cookie', cookie)
+    .set('X-CSRF-Token', csrf).send({ customerName: 'Riya Kapoor', mobile: '9876543210', leadStatus: 'New' });
+  assert.equal(l.status, 201, JSON.stringify(l.body));
+  const signInAgain = await signIn();
+  const clients = await supertest(app).get('/api/clients').set('Cookie', signInAgain.cookie);
+  assert.equal(clients.body.clients.length, 1);
+  assert.equal(clients.body.clients[0].id, c.body.client.id);
+  const leads = await supertest(app).get('/api/leads').set('Cookie', signInAgain.cookie);
+  assert.equal(leads.body.leads.length, 1);
+  const updated = await supertest(app).put(`/api/clients/${c.body.client.id}`)
+    .set('Cookie', signInAgain.cookie).set('X-CSRF-Token', decodeURIComponent(signInAgain.csrfToken))
+    .send({ weddingVenue: 'The Taj Mahal Palace' });
+  assert.equal(updated.status, 200, JSON.stringify(updated.body));
+  assert.equal(updated.body.client.weddingVenue, 'The Taj Mahal Palace');
+  assert.equal(updated.body.client.createdAt, c.body.client.createdAt);
+  const deleted = await supertest(app).delete(`/api/leads/${l.body.lead.id}`)
+    .set('Cookie', signInAgain.cookie).set('X-CSRF-Token', decodeURIComponent(signInAgain.csrfToken));
+  assert.equal(deleted.status, 200);
+  const emptyLeads = await supertest(app).get('/api/leads').set('Cookie', signInAgain.cookie);
+  assert.equal(emptyLeads.body.leads.length, 0);
+  const status = await supertest(app).get('/api/storage/status').set('Cookie', signInAgain.cookie);
+  assert.equal(status.status, 200, JSON.stringify(status.body));
+  assert.equal(status.body.crmFileCount, 4);
+  const verify = await supertest(app).post('/api/storage/verify').set('Cookie', signInAgain.cookie)
+    .set('X-CSRF-Token', decodeURIComponent(signInAgain.csrfToken));
+  assert.equal(verify.status, 200, JSON.stringify(verify.body));
+  assert.equal(verify.body.verified, true, JSON.stringify(verify.body));
+});
+
+test('CRM routes require authentication and mutations require CSRF', async () => {
+  assert.equal((await supertest(app).get('/api/clients')).status, 401);
+  assert.equal((await supertest(app).get('/api/leads')).status, 401);
+  assert.equal((await supertest(app).get('/api/storage/status')).status, 401);
+  const { cookie, csrfToken } = await signIn();
+  assert.equal((await supertest(app).post('/api/clients').set('Cookie', cookie).send({ fullName: 'A', mobile: '1234567' })).status, 403);
+  assert.equal((await supertest(app).post('/api/storage/verify').set('Cookie', cookie)).status, 403);
+  const invalid = await supertest(app).post('/api/leads').set('Cookie', cookie)
+    .set('X-CSRF-Token', decodeURIComponent(csrfToken)).send({ customerName: 'A', mobile: '1234567', leadStatus: 'Invalid' });
+  assert.equal(invalid.status, 400);
 });

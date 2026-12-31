@@ -12,6 +12,9 @@ dotenv.config({ path: path.join(backendRoot, '.env') });
 dotenv.config({ path: path.join(repoRoot, '.env') });
 
 const NODE_ENV = process.env.NODE_ENV || 'development';
+if (NODE_ENV === 'production' && !process.env.TOKEN_STORE_DIR?.trim()) {
+  throw new Error('TOKEN_STORE_DIR must point to a persistent private volume in production.');
+}
 
 // A session secret is required. In development we generate an ephemeral one so the
 // UI can boot before configuration; in production missing configuration fails fast.
@@ -35,6 +38,7 @@ export const env = {
     'http://localhost:5000/api/auth/google/callback',
   FRONTEND_URL: process.env.FRONTEND_URL?.trim() || 'http://localhost:5173',
   SESSION_SECRET: resolveSessionSecret(),
+  TOKEN_STORE_DIR: process.env.TOKEN_STORE_DIR?.trim() || '',
   usingEphemeralSessionSecret: !process.env.SESSION_SECRET?.trim(),
 };
 

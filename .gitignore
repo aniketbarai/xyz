@@ -20,3 +20,8 @@ npm-debug.log*
 
 # Coverage / test output
 coverage/
+
+# Encrypted credential vault (never commit even encrypted credentials)
+.token-vault/
+token-vault/
+*.enc

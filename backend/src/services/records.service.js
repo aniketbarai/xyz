@@ -4,17 +4,17 @@ import {
   RECORDS_APP_PROPERTY_KEY,
 } from '../config/google.js';
 import {
-  findAppDataFiles,
-  getAppDataFileMetadata,
-  downloadFileJson,
-  createJsonFile,
-  updateJsonFile,
-} from './appDataFile.service.js';
-import { AppError } from '../utils/errors.js';
+  readCollection,
+  mutateCollection,
+  readCollectionLockless,
+  isPlainObject,
+} from './collectionStore.service.js';
 import { withAppDataAccountLock } from './appDataLock.service.js';
+import { AppError } from '../utils/errors.js';
 
-// App Data Folder mutations share a per-account lock with backup operations.
-// Cross-instance concurrency is additionally constrained by Drive ETags.
+// Legacy generic records (records.json). Shares the same safe
+// read-modify-write engine as the Wedding Studio CRM collections
+// (clients.json / leads.json) via collectionStore.service.js.
 
 const RECORD_LIMITS = {
   fullName: 120,
@@ -90,10 +90,6 @@ export function sanitizeRecordInput(input, { partial = false } = {}) {
   return output;
 }
 
-function isPlainObject(value) {
-  return value && typeof value === 'object' && !Array.isArray(value);
-}
-
 function assertValidStoredRecord(record, index) {
   if (
     !isPlainObject(record) ||
@@ -148,87 +144,46 @@ function buildStoredRecords(user, records, existing = {}) {
   };
 }
 
-async function readRecordsFromDrive(accessToken, googleSub) {
-  const files = await findAppDataFiles(accessToken, RECORDS_FILE_NAME);
-  if (!files.length) {
-    return {
-      records: [],
-      fileId: null,
-      duplicates: 0,
-      created: null,
-      updated: null,
-      etag: null,
-      headRevisionId: null,
-      raw: null,
-    };
-  }
-
-  const file = files[0];
-  const [{ etag }, data] = await Promise.all([
-    getAppDataFileMetadata(accessToken, file.id),
-    downloadFileJson(accessToken, file.id, 'Your records file'),
-  ]);
-
+function recordsStoreOptions(user) {
   return {
-    records: parseStoredRecords(data, googleSub),
-    fileId: file.id,
-    duplicates: files.length - 1,
-    created: data?.createdAt || file.createdTime || null,
-    updated: data?.updatedAt || file.modifiedTime || null,
-    etag,
-    headRevisionId: file.headRevisionId || null,
-    raw: data,
+    fileName: RECORDS_FILE_NAME,
+    label: 'records',
+    errorPrefix: 'RECORDS',
+    appPropertyKey: RECORDS_APP_PROPERTY_KEY,
+    serialize: (items, snapshot) => buildStoredRecords(user, items, snapshot?.raw || {}),
+    deserialize: (data) => parseStoredRecords(data, user.sub),
   };
 }
 
-async function persistRecordsToDrive({ accessToken, user, records, snapshot }) {
-  const payload = buildStoredRecords(user, records, snapshot?.raw || {});
-
-  if (!snapshot?.fileId) {
-    const created = await createJsonFile(accessToken, {
-      name: RECORDS_FILE_NAME,
-      data: payload,
-      appProperties: {
-        mycloudApp: 'mycloud',
-        [RECORDS_APP_PROPERTY_KEY]: user.sub,
-      },
-    });
-    return { ...snapshot, fileId: created.id, created: payload.createdAt, updated: payload.updatedAt };
-  }
-
-  // If Google supplied an ETag, make the update conditional. A changed file
-  // yields 409 from classifyGoogleApiError instead of silently overwriting.
-  await updateJsonFile(accessToken, snapshot.fileId, payload, { ifMatch: snapshot.etag || undefined });
-  return { ...snapshot, updated: payload.updatedAt };
-}
-
-function publicSnapshot(snapshot) {
-  return {
-    duplicates: snapshot.duplicates,
-    file: snapshot.fileId
-      ? { id: snapshot.fileId, name: RECORDS_FILE_NAME }
-      : { id: null, name: RECORDS_FILE_NAME },
-    created: snapshot.created || null,
-    updated: snapshot.updated || null,
-  };
+function sortByCreatedDesc(records) {
+  return [...records].sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+  );
 }
 
 export async function getRecordsLockless(accessToken, user) {
-  const snapshot = await readRecordsFromDrive(accessToken, user.sub);
-  const sorted = [...snapshot.records].sort((a, b) =>
-    new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
-  );
-  return { ...publicSnapshot(snapshot), records: sorted };
+  const snapshot = await readCollectionLockless(accessToken, user, recordsStoreOptions(user));
+  return { ...snapshot, records: sortByCreatedDesc(snapshot.items) };
 }
 
 export async function getRecords(accessToken, user) {
-  return withAppDataAccountLock(user.sub, () => getRecordsLockless(accessToken, user));
+  return withAppDataAccountLock(user.sub, async () => {
+    const snapshot = await readCollection(accessToken, user, recordsStoreOptions(user));
+    return {
+      duplicates: snapshot.duplicates,
+      file: snapshot.fileId
+        ? { id: snapshot.fileId, name: RECORDS_FILE_NAME }
+        : { id: null, name: RECORDS_FILE_NAME },
+      created: snapshot.created,
+      updated: snapshot.updated,
+      records: sortByCreatedDesc(snapshot.items),
+    };
+  });
 }
 
 export async function createRecord(accessToken, user, input) {
   const fields = sanitizeRecordInput(input);
-  return withAppDataAccountLock(user.sub, async () => {
-    const snapshot = await readRecordsFromDrive(accessToken, user.sub);
+  return mutateCollection(accessToken, user, recordsStoreOptions(user), (items) => {
     const now = new Date().toISOString();
     const record = {
       id: randomUUID(),
@@ -238,13 +193,7 @@ export async function createRecord(accessToken, user, input) {
       createdAt: now,
       updatedAt: now,
     };
-    const saved = await persistRecordsToDrive({
-      accessToken,
-      user,
-      records: [...snapshot.records, record],
-      snapshot,
-    });
-    return { ...publicSnapshot(saved), record };
+    return { items: [...items, record], result: { record } };
   });
 }
 
@@ -254,18 +203,13 @@ export async function updateRecord(accessToken, user, recordId, input) {
   }
   const fields = sanitizeRecordInput(input, { partial: true });
 
-  return withAppDataAccountLock(user.sub, async () => {
-    const snapshot = await readRecordsFromDrive(accessToken, user.sub);
-    if (!snapshot.fileId) {
-      throw new AppError(404, 'RECORD_NOT_FOUND', 'Record not found.');
-    }
-
-    const index = snapshot.records.findIndex((record) => record.id === recordId);
+  return mutateCollection(accessToken, user, recordsStoreOptions(user), (items) => {
+    const index = items.findIndex((record) => record.id === recordId);
     if (index === -1) {
       throw new AppError(404, 'RECORD_NOT_FOUND', 'Record not found.');
     }
 
-    const existing = snapshot.records[index];
+    const existing = items[index];
     const updated = {
       ...existing,
       ...fields,
@@ -276,11 +220,10 @@ export async function updateRecord(accessToken, user, recordId, input) {
       updatedAt: new Date().toISOString(),
     };
 
-    const records = snapshot.records.map((record, recordIndex) =>
+    const records = items.map((record, recordIndex) =>
       recordIndex === index ? updated : record,
     );
-    const saved = await persistRecordsToDrive({ accessToken, user, records, snapshot });
-    return { ...publicSnapshot(saved), record: updated };
+    return { items: records, result: { record: updated } };
   });
 }
 
@@ -289,19 +232,13 @@ export async function deleteRecord(accessToken, user, recordId) {
     throw new AppError(400, 'RECORD_ID_INVALID', 'Record ID is invalid.');
   }
 
-  return withAppDataAccountLock(user.sub, async () => {
-    const snapshot = await readRecordsFromDrive(accessToken, user.sub);
-    if (!snapshot.fileId) {
+  return mutateCollection(accessToken, user, recordsStoreOptions(user), (items) => {
+    if (!items.some((record) => record.id === recordId)) {
       throw new AppError(404, 'RECORD_NOT_FOUND', 'Record not found.');
     }
-
-    const index = snapshot.records.findIndex((record) => record.id === recordId);
-    if (index === -1) {
-      throw new AppError(404, 'RECORD_NOT_FOUND', 'Record not found.');
-    }
-
-    const records = snapshot.records.filter((record) => record.id !== recordId);
-    const saved = await persistRecordsToDrive({ accessToken, user, records, snapshot });
-    return { ...publicSnapshot(saved), deletedId: recordId };
+    return {
+      items: items.filter((record) => record.id !== recordId),
+      result: { deletedId: recordId },
+    };
   });
 }
